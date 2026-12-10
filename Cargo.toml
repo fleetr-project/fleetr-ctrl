@@ -1,0 +1,6 @@
+[package]
+name = "fleetr-ctrl"
+version = "0.0.0"
+edition = "2021"
+description = "Controllers: Deployment reconcile, node lease expiry, dependsOn resolution."
+publish = false
