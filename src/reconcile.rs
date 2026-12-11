@@ -1,0 +1,742 @@
+//! Level-triggered Deployment reconcile.
+//!
+//! [`reconcile`] is a pure function of the observed [`State`]: it reads
+//! Deployments, Pods, Nodes and node leases and returns the [`Action`]s that
+//! move the cluster toward the desired state. It keeps no memory between
+//! calls, so calling it twice on the same state yields the same actions, and
+//! the caller may drop or retry actions freely. Time is an input
+//! (`now_ms`), never read from a clock.
+//!
+//! Rules, in order:
+//! 1. A Node whose lease is missing or expired is marked NotReady.
+//! 2. A Pod is *live* when it is Pending or Running and is either unscheduled
+//!    or bound to a live Node (Ready with a fresh lease). Owned Pods that are
+//!    not live (terminal, or on a dead or unknown Node) are deleted, so the
+//!    Deployment replaces them elsewhere: this is the reschedule path.
+//! 3. Surplus live Pods are deleted: unscheduled first, then not-ready, then
+//!    by name, highest first.
+//! 4. Missing Pods are created only when every `dependsOn` target is Ready
+//!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
+//!    Node: live). Scale-down and cleanup are never gated.
+
+use fleetr_api::types::{Deployment, Kind, Node, ObjectMeta, Pod, PodPhase};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Everything the controller observes.
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    pub deployments: Vec<Deployment>,
+    pub pods: Vec<Pod>,
+    pub nodes: Vec<Node>,
+    /// Last lease renewal time per Node name, on the caller's clock (ms).
+    pub leases: BTreeMap<String, u64>,
+    pub now_ms: u64,
+    /// A lease renewed at `t` is fresh while `now_ms < t + lease_ttl_ms`.
+    pub lease_ttl_ms: u64,
+}
+
+/// A write the caller should perform against the API server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Set `status.ready = false` on this Node.
+    MarkNodeNotReady {
+        node: String,
+    },
+    DeletePod {
+        name: String,
+    },
+    CreatePod(Pod),
+}
+
+/// Compute the actions for one reconcile pass. Output order is deterministic:
+/// Node marks (by name), then per Deployment (by name) deletes, then creates.
+pub fn reconcile(s: &State) -> Vec<Action> {
+    let mut actions = Vec::new();
+
+    let mut nodes: Vec<&Node> = s.nodes.iter().collect();
+    nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    for n in &nodes {
+        if n.status.ready && s.lease_expired(&n.metadata.name) {
+            actions.push(Action::MarkNodeNotReady {
+                node: n.metadata.name.clone(),
+            });
+        }
+    }
+
+    let mut deployments: Vec<&Deployment> = s.deployments.iter().collect();
+    deployments.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    // Pod names already taken, including Pods deleted in this pass: their
+    // delete may not have landed yet when the create arrives.
+    let mut used: BTreeSet<String> = s.pods.iter().map(|p| p.metadata.name.clone()).collect();
+
+    for d in deployments {
+        let owned = s.owned_pods(d);
+        let (mut live, dead): (Vec<&Pod>, Vec<&Pod>) =
+            owned.into_iter().partition(|p| s.pod_live(p));
+        for p in dead {
+            actions.push(Action::DeletePod {
+                name: p.metadata.name.clone(),
+            });
+        }
+        let want = d.spec.replicas.max(0) as usize;
+        if live.len() > want {
+            live.sort_by_key(|p| {
+                (
+                    p.spec.node_name.is_some(),
+                    p.status.ready,
+                    Reverse(p.metadata.name.as_str()),
+                )
+            });
+            for p in &live[..live.len() - want] {
+                actions.push(Action::DeletePod {
+                    name: p.metadata.name.clone(),
+                });
+            }
+        } else if live.len() < want && s.dependencies_ready(&d.metadata) {
+            for _ in live.len()..want {
+                let name = next_pod_name(&d.metadata.name, &mut used);
+                actions.push(Action::CreatePod(Pod {
+                    metadata: ObjectMeta {
+                        name,
+                        labels: d.spec.template.labels.clone(),
+                        ..Default::default()
+                    },
+                    spec: d.spec.template.spec.clone(),
+                    status: Default::default(),
+                }));
+            }
+        }
+    }
+    actions
+}
+
+impl State {
+    /// A missing lease counts as expired: the Node never proved it is alive.
+    fn lease_expired(&self, node: &str) -> bool {
+        self.leases
+            .get(node)
+            .is_none_or(|&t| self.now_ms >= t.saturating_add(self.lease_ttl_ms))
+    }
+
+    fn node_live(&self, name: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.metadata.name == name && n.status.ready)
+            && !self.lease_expired(name)
+    }
+
+    fn pod_live(&self, p: &Pod) -> bool {
+        matches!(p.status.phase, PodPhase::Pending | PodPhase::Running)
+            && p.spec
+                .node_name
+                .as_deref()
+                .is_none_or(|n| self.node_live(n))
+    }
+
+    /// The Deployment that owns `p`: the first by name whose selector matches.
+    // shortcut: ownership is by selector, not an owner reference, so Pods of a
+    // deleted Deployment are orphaned and never collected; add an owner field
+    // to ObjectMeta (fleetr-api) when Deployment deletion must cascade.
+    fn owner(&self, p: &Pod) -> Option<&Deployment> {
+        self.deployments
+            .iter()
+            .filter(|d| {
+                !d.spec.selector.is_empty()
+                    && d.spec
+                        .selector
+                        .iter()
+                        .all(|(k, v)| p.metadata.labels.get(k) == Some(v))
+            })
+            .min_by(|a, b| a.metadata.name.cmp(&b.metadata.name))
+    }
+
+    fn owned_pods(&self, d: &Deployment) -> Vec<&Pod> {
+        self.pods
+            .iter()
+            .filter(|p| self.owner(p).map(|o| &o.metadata.name) == Some(&d.metadata.name))
+            .collect()
+    }
+
+    fn deployment_ready(&self, d: &Deployment) -> bool {
+        let ready = self
+            .owned_pods(d)
+            .into_iter()
+            .filter(|p| self.pod_live(p) && p.status.ready)
+            .count();
+        ready >= d.spec.replicas.max(0) as usize
+    }
+
+    /// Every `dependsOn` target exists and is Ready. Unknown targets block.
+    fn dependencies_ready(&self, m: &ObjectMeta) -> bool {
+        m.depends_on.iter().all(|dep| match dep.kind {
+            Kind::Node => self.node_live(&dep.name),
+            Kind::Pod => self
+                .pods
+                .iter()
+                .any(|p| p.metadata.name == dep.name && self.pod_live(p) && p.status.ready),
+            Kind::Deployment => self
+                .deployments
+                .iter()
+                .any(|d| d.metadata.name == dep.name && self.deployment_ready(d)),
+        })
+    }
+}
+
+/// `<deployment>-<i>` with the smallest unused `i`, truncating the prefix so
+/// the result stays a valid DNS label (at most 63 chars).
+fn next_pod_name(deployment: &str, used: &mut BTreeSet<String>) -> String {
+    let name = (0u64..)
+        .map(|i| {
+            let suffix = format!("-{i}");
+            let keep = deployment.len().min(63 - suffix.len());
+            format!("{}{suffix}", &deployment[..keep])
+        })
+        .find(|n| !used.contains(n))
+        .expect("u64 suffixes do not run out");
+    used.insert(name.clone());
+    name
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetr_api::types::{
+        Condition, Container, DependsOn, DeploymentSpec, NodeSpec, NodeStatus, PodSpec, PodStatus,
+        PodTemplate,
+    };
+
+    const TTL: u64 = 10;
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn deployment(name: &str, replicas: i64) -> Deployment {
+        let app = labels(&[("app", name)]);
+        Deployment {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas,
+                selector: app.clone(),
+                template: PodTemplate {
+                    labels: app,
+                    spec: PodSpec {
+                        containers: vec![Container {
+                            name: "main".into(),
+                            image: "oci:test".into(),
+                            ..Default::default()
+                        }],
+                        node_name: None,
+                    },
+                },
+            },
+            status: Default::default(),
+        }
+    }
+
+    fn needs(mut d: Deployment, kind: Kind, name: &str) -> Deployment {
+        d.metadata.depends_on.push(DependsOn {
+            kind,
+            name: name.into(),
+            condition: Condition::Ready,
+        });
+        d
+    }
+
+    fn pod(name: &str, app: &str, node: Option<&str>, phase: PodPhase, ready: bool) -> Pod {
+        let mut p = deployment(app, 1).spec.template;
+        p.spec.node_name = node.map(Into::into);
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                labels: p.labels,
+                ..Default::default()
+            },
+            spec: p.spec,
+            status: PodStatus { phase, ready },
+        }
+    }
+
+    fn running(name: &str, app: &str, node: &str) -> Pod {
+        pod(name, app, Some(node), PodPhase::Running, true)
+    }
+
+    fn node(name: &str, ready: bool) -> Node {
+        Node {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: NodeSpec::default(),
+            status: NodeStatus { ready },
+        }
+    }
+
+    /// One live node `n1` (renewed at t=100, now=100).
+    fn state(deployments: Vec<Deployment>, pods: Vec<Pod>) -> State {
+        State {
+            deployments,
+            pods,
+            nodes: vec![node("n1", true)],
+            leases: BTreeMap::new(),
+            now_ms: 100,
+            lease_ttl_ms: TTL,
+        }
+        .with_lease("n1", 100)
+    }
+
+    impl State {
+        fn with_lease(mut self, n: &str, t: u64) -> Self {
+            self.leases.insert(n.into(), t);
+            self
+        }
+    }
+
+    fn created(a: &[Action]) -> Vec<&str> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::CreatePod(p) => Some(p.metadata.name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn deleted(a: &[Action]) -> Vec<&str> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::DeletePod { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scale_up_creates_pods_from_template() {
+        let d = deployment("web", 2);
+        let a = reconcile(&state(vec![d.clone()], vec![]));
+        assert_eq!(created(&a), ["web-0", "web-1"]);
+        let Action::CreatePod(p) = &a[0] else {
+            unreachable!()
+        };
+        assert_eq!(p.metadata.labels, d.spec.template.labels);
+        assert_eq!(p.spec, d.spec.template.spec);
+        assert_eq!(p.metadata.resource_version, 0);
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn steady_state_is_a_no_op_and_names_skip_taken_ones() {
+        let s = state(
+            vec![deployment("web", 2)],
+            vec![running("web-0", "web", "n1"), running("web-1", "web", "n1")],
+        );
+        assert_eq!(reconcile(&s), []);
+        // web-1 is taken by a Pod of another app; the replacement gets web-2.
+        let s = state(
+            vec![deployment("web", 2)],
+            vec![running("web-0", "web", "n1"), running("web-1", "db", "n1")],
+        );
+        assert_eq!(created(&reconcile(&s)), ["web-2"]);
+    }
+
+    #[test]
+    fn scale_down_prefers_unscheduled_then_not_ready_then_highest_name() {
+        let s = state(
+            vec![deployment("web", 1)],
+            vec![
+                running("web-0", "web", "n1"),
+                running("web-1", "web", "n1"),
+                pod("web-2", "web", Some("n1"), PodPhase::Running, false),
+                pod("web-3", "web", None, PodPhase::Pending, false),
+            ],
+        );
+        assert_eq!(deleted(&reconcile(&s)), ["web-3", "web-2", "web-1"]);
+        let mut s = s;
+        s.deployments[0].spec.replicas = 0;
+        assert_eq!(reconcile(&s).len(), 4);
+    }
+
+    #[test]
+    fn terminal_pods_are_deleted_and_replaced() {
+        let s = state(
+            vec![deployment("web", 2)],
+            vec![
+                running("web-0", "web", "n1"),
+                pod("web-1", "web", Some("n1"), PodPhase::Failed, false),
+                pod("web-2", "web", Some("n1"), PodPhase::Succeeded, false),
+            ],
+        );
+        let a = reconcile(&s);
+        assert_eq!(deleted(&a), ["web-1", "web-2"]);
+        assert_eq!(
+            created(&a),
+            ["web-3"],
+            "names of pending deletes are not reused"
+        );
+    }
+
+    #[test]
+    fn expired_lease_marks_node_not_ready_and_reschedules_its_pods() {
+        let mut s = state(
+            vec![deployment("web", 2)],
+            vec![running("web-0", "web", "n1"), running("web-1", "web", "n2")],
+        );
+        s.nodes.push(node("n2", true));
+        s.nodes.push(node("n3", true)); // no lease at all
+        s = s.with_lease("n2", 100 - TTL); // expires exactly now
+        let a = reconcile(&s);
+        assert_eq!(
+            a[..2],
+            [
+                Action::MarkNodeNotReady { node: "n2".into() },
+                Action::MarkNodeNotReady { node: "n3".into() },
+            ]
+        );
+        assert_eq!(deleted(&a), ["web-1"]);
+        assert_eq!(created(&a), ["web-2"]);
+
+        // One millisecond earlier the lease is still fresh.
+        s.now_ms -= 1;
+        assert_eq!(
+            reconcile(&s),
+            [Action::MarkNodeNotReady { node: "n3".into() }]
+        );
+    }
+
+    #[test]
+    fn pods_on_not_ready_or_unknown_nodes_are_replaced_without_marking() {
+        let mut s = state(
+            vec![deployment("web", 2)],
+            vec![
+                running("web-0", "web", "n2"),
+                running("web-1", "web", "ghost"),
+            ],
+        );
+        s.nodes.push(node("n2", false));
+        s = s.with_lease("n2", 100); // fresh lease does not override NotReady
+        let a = reconcile(&s);
+        assert_eq!(deleted(&a), ["web-0", "web-1"]);
+        assert_eq!(created(&a), ["web-2", "web-3"]);
+        assert!(!a
+            .iter()
+            .any(|a| matches!(a, Action::MarkNodeNotReady { .. })));
+    }
+
+    #[test]
+    fn depends_on_deployment_waits_for_ready_replicas() {
+        let db = deployment("db", 2);
+        let web = needs(deployment("web", 1), Kind::Deployment, "db");
+        // db has one ready Pod and one not-ready Pod: web must wait.
+        let mut s = state(
+            vec![web, db],
+            vec![
+                running("db-0", "db", "n1"),
+                pod("db-1", "db", Some("n1"), PodPhase::Running, false),
+            ],
+        );
+        assert_eq!(reconcile(&s), []);
+        s.pods[1].status.ready = true;
+        assert_eq!(created(&reconcile(&s)), ["web-0"]);
+        // A ready Pod on a dead node does not count.
+        s.nodes.push(node("n2", true));
+        s.pods[1].spec.node_name = Some("n2".into());
+        let a = reconcile(&s);
+        assert!(created(&a).iter().all(|n| n.starts_with("db-")), "{a:?}");
+    }
+
+    #[test]
+    fn depends_on_pod_node_and_unknown_targets() {
+        let s = |dep_kind, dep: &str| {
+            state(
+                vec![needs(deployment("web", 1), dep_kind, dep)],
+                vec![
+                    running("cfg", "x", "n1"),
+                    pod("slow", "x", Some("n1"), PodPhase::Running, false),
+                ],
+            )
+        };
+        assert_eq!(created(&reconcile(&s(Kind::Pod, "cfg"))), ["web-0"]);
+        assert_eq!(reconcile(&s(Kind::Pod, "slow")), []);
+        assert_eq!(reconcile(&s(Kind::Pod, "missing")), []);
+        assert_eq!(created(&reconcile(&s(Kind::Node, "n1"))), ["web-0"]);
+        assert_eq!(reconcile(&s(Kind::Node, "n9")), []);
+        assert_eq!(reconcile(&s(Kind::Deployment, "missing")), []);
+        // replicas = 0 is trivially Ready.
+        let mut st = s(Kind::Deployment, "db");
+        st.deployments.push(deployment("db", 0));
+        assert_eq!(created(&reconcile(&st)), ["web-0"]);
+    }
+
+    #[test]
+    fn blocked_dependencies_still_allow_scale_down_and_cleanup() {
+        let web = needs(deployment("web", 1), Kind::Deployment, "missing");
+        let s = state(
+            vec![web],
+            vec![
+                running("web-0", "web", "n1"),
+                running("web-1", "web", "n1"),
+                pod("web-2", "web", Some("n1"), PodPhase::Failed, false),
+            ],
+        );
+        assert_eq!(deleted(&reconcile(&s)), ["web-2", "web-1"]);
+    }
+
+    #[test]
+    fn unowned_pods_are_left_alone_and_overlaps_go_to_the_first_deployment() {
+        let mut wide = deployment("a-wide", 1);
+        wide.spec.selector = labels(&[("tier", "web")]);
+        wide.spec
+            .template
+            .labels
+            .insert("tier".into(), "web".into());
+        let mut narrow = deployment("b-narrow", 1);
+        narrow
+            .spec
+            .template
+            .labels
+            .insert("tier".into(), "web".into());
+        let mut p = running("b-narrow-0", "b-narrow", "n1");
+        p.metadata.labels.insert("tier".into(), "web".into());
+        let s = state(vec![narrow, wide], vec![p, running("lone", "zzz", "n1")]);
+        // The shared Pod belongs to a-wide, so b-narrow creates its own.
+        assert_eq!(created(&reconcile(&s)), ["b-narrow-1"]);
+    }
+
+    #[test]
+    fn long_deployment_names_yield_valid_pod_names() {
+        let name = "x".repeat(63);
+        let mut used = BTreeSet::new();
+        let first = next_pod_name(&name, &mut used);
+        assert_eq!(first.len(), 63);
+        assert!(first.ends_with("-0"));
+        for _ in 0..20 {
+            let n = next_pod_name(&name, &mut used);
+            assert!(fleetr_api::types::is_dns_label(&n), "{n}");
+        }
+        assert_eq!(used.len(), 21);
+    }
+
+    // ---- randomized convergence ----
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+        fn chance(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+    }
+
+    fn apply(s: &mut State, actions: &[Action]) {
+        for a in actions {
+            match a {
+                Action::MarkNodeNotReady { node } => {
+                    let n = s.nodes.iter_mut().find(|n| &n.metadata.name == node);
+                    let n = n.expect("marked node exists");
+                    assert!(n.status.ready, "marked node was ready");
+                    n.status.ready = false;
+                }
+                Action::DeletePod { name } => {
+                    let before = s.pods.len();
+                    s.pods.retain(|p| &p.metadata.name != name);
+                    assert_eq!(s.pods.len() + 1, before, "deleted pod {name} exists");
+                }
+                Action::CreatePod(p) => {
+                    assert!(
+                        s.pods.iter().all(|q| q.metadata.name != p.metadata.name),
+                        "duplicate {}",
+                        p.metadata.name
+                    );
+                    assert_eq!(p.validate(), Ok(()));
+                    s.pods.push(p.clone());
+                }
+            }
+        }
+    }
+
+    fn random_state(r: &mut Rng) -> (State, Vec<String>) {
+        let mut s = State {
+            now_ms: 1000,
+            lease_ttl_ms: TTL,
+            ..Default::default()
+        };
+        let node_names: Vec<String> = (0..r.below(4)).map(|i| format!("n{i}")).collect();
+        for n in &node_names {
+            s.nodes.push(node(n, r.chance(2)));
+            if !r.chance(4) {
+                s.leases.insert(n.clone(), 1000 - r.below(2 * TTL));
+            }
+        }
+        let dep_names: Vec<String> = (0..1 + r.below(5)).map(|i| format!("d{i}")).collect();
+        for (i, name) in dep_names.iter().enumerate() {
+            let mut d = deployment(name, r.below(4) as i64);
+            // Only earlier Deployments: the graph stays acyclic, as validated input would be.
+            for earlier in &dep_names[..i] {
+                if r.chance(3) {
+                    d = needs(d, Kind::Deployment, earlier);
+                }
+            }
+            if !node_names.is_empty() && r.chance(5) {
+                let n = &node_names[r.below(node_names.len() as u64) as usize];
+                d = needs(d, Kind::Node, n);
+            }
+            if r.chance(10) {
+                d = needs(d, Kind::Deployment, "nope");
+            }
+            s.deployments.push(d);
+            for j in 0..r.below(5) {
+                let phases = [
+                    PodPhase::Pending,
+                    PodPhase::Running,
+                    PodPhase::Succeeded,
+                    PodPhase::Failed,
+                ];
+                let phase = phases[r.below(4) as usize];
+                let node = match r.below(3) {
+                    0 => None,
+                    1 => Some("ghost".to_string()),
+                    _ if node_names.is_empty() => None,
+                    _ => Some(node_names[r.below(node_names.len() as u64) as usize].clone()),
+                };
+                let mut p = pod(&format!("old-{name}-{j}"), name, None, phase, r.chance(2));
+                p.spec.node_name = node;
+                s.pods.push(p);
+            }
+        }
+        (s, node_names)
+    }
+
+    #[test]
+    fn random_worlds_converge_and_are_level_triggered() {
+        let mut r = Rng(0x2545_f491_4f6c_dd1d);
+        for seed in 0..400 {
+            let (mut s, node_names) = random_state(&mut r);
+            // Nodes that stop renewing their lease (a crash). Never revived.
+            let crashed: BTreeSet<&String> = node_names.iter().filter(|_| r.chance(3)).collect();
+            let mut converged = false;
+            for _step in 0..200 {
+                let a = reconcile(&s);
+                assert_eq!(a, reconcile(&s.clone()), "deterministic");
+                for act in &a {
+                    if let Action::CreatePod(p) = act {
+                        let owner = s.owner(p).expect("created pod is owned");
+                        assert!(
+                            oracle_deps_ready(&s, owner),
+                            "seed {seed}: {} created with unmet dependencies",
+                            p.metadata.name
+                        );
+                    }
+                }
+                let mut after = s.clone();
+                apply(&mut after, &a);
+                assert_eq!(
+                    reconcile(&after),
+                    [],
+                    "seed {seed}: applying the actions reaches a fixpoint"
+                );
+
+                // World step: time passes, live agents renew and report Ready,
+                // the scheduler binds, bound Pods start, then become Ready.
+                let mut world = after.clone();
+                world.now_ms += 1 + r.below(3);
+                for n in &mut world.nodes {
+                    if !crashed.contains(&n.metadata.name) {
+                        world.leases.insert(n.metadata.name.clone(), world.now_ms);
+                        n.status.ready = true;
+                    }
+                }
+                let live: Vec<String> = node_names
+                    .iter()
+                    .filter(|n| world.node_live(n))
+                    .cloned()
+                    .collect();
+                for p in &mut world.pods {
+                    if p.spec.node_name.is_none() && !live.is_empty() {
+                        p.spec.node_name = Some(live[r.below(live.len() as u64) as usize].clone());
+                    } else if p.spec.node_name.is_some() {
+                        // Deterministic so that "nothing changed" really means quiescent.
+                        match p.status.phase {
+                            PodPhase::Pending => p.status.phase = PodPhase::Running,
+                            PodPhase::Running => p.status.ready = true,
+                            _ => {}
+                        }
+                    }
+                }
+                let quiet = a.is_empty()
+                    && world.pods == s.pods
+                    && world.nodes == s.nodes
+                    && crashed.iter().all(|n| s.lease_expired(n));
+                s = world;
+                if quiet {
+                    converged = true;
+                    break;
+                }
+            }
+            assert!(converged, "seed {seed} did not converge");
+
+            // At quiescence every Deployment whose dependencies are Ready has
+            // exactly `replicas` live Pods, and they are all Ready if a node lives.
+            let any_live = node_names.iter().any(|n| !crashed.contains(n));
+            for d in &s.deployments {
+                let name = &d.metadata.name;
+                let owned = s.owned_pods(d);
+                assert!(owned.iter().all(|p| s.pod_live(p)), "seed {seed}: dead pod");
+                assert!(owned.len() <= d.spec.replicas as usize, "seed {seed}");
+                if oracle_deps_ready(&s, d) {
+                    assert_eq!(owned.len(), d.spec.replicas as usize, "seed {seed}: {name}");
+                    if any_live {
+                        assert!(owned.iter().all(|p| p.status.ready), "seed {seed}: {name}");
+                    }
+                }
+            }
+            for n in &s.nodes {
+                assert_eq!(
+                    n.status.ready,
+                    !crashed.contains(&n.metadata.name),
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+
+    /// Test-side restatement of dependency readiness, written against the raw
+    /// fields (the random test gives each Deployment the distinct label app=<name>).
+    fn oracle_deps_ready(s: &State, d: &Deployment) -> bool {
+        let node_ok = |n: &str| {
+            s.nodes
+                .iter()
+                .any(|x| x.metadata.name == n && x.status.ready)
+                && s.leases
+                    .get(n)
+                    .is_some_and(|&t| s.now_ms < t + s.lease_ttl_ms)
+        };
+        d.metadata.depends_on.iter().all(|dep| match dep.kind {
+            Kind::Node => node_ok(&dep.name),
+            Kind::Deployment => s.deployments.iter().any(|x| {
+                x.metadata.name == dep.name
+                    && s.pods
+                        .iter()
+                        .filter(|p| {
+                            p.metadata.labels.get("app") == Some(&dep.name)
+                                && p.status.ready
+                                && matches!(p.status.phase, PodPhase::Pending | PodPhase::Running)
+                                && p.spec.node_name.as_deref().is_none_or(node_ok)
+                        })
+                        .count() as i64
+                        >= x.spec.replicas
+            }),
+            Kind::Pod => unreachable!("not generated"),
+        })
+    }
+}

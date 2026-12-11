@@ -4,3 +4,6 @@ version = "0.0.0"
 edition = "2021"
 description = "Controllers: Deployment reconcile, node lease expiry, dependsOn resolution."
 publish = false
+
+[dependencies]
+fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
