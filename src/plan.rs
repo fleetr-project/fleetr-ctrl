@@ -1,0 +1,400 @@
+//! Dry-run planning: what would the controllers do if a change were applied?
+//!
+//! [`plan`] takes the observed [`State`] (read by the caller at some store
+//! revision) and the proposed objects by shared reference. It has no store
+//! handle and works on a private copy, so it cannot write: the read-only view
+//! is enforced by the signature. It applies the proposal in memory, then runs
+//! [`reconcile`] and [`fleetr_sched::schedule`] to a fixed point and diffs the
+//! result against the input.
+
+use crate::reconcile::{reconcile, Action, State};
+use fleetr_api::types::{Deployment, Node, Pod};
+use std::collections::BTreeMap;
+
+/// Objects a change would create or replace, matched by name within a kind.
+/// An existing object keeps its status: apply writes metadata and spec only.
+#[derive(Debug, Clone, Default)]
+pub struct Proposed {
+    pub deployments: Vec<Deployment>,
+    pub pods: Vec<Pod>,
+    pub nodes: Vec<Node>,
+}
+
+/// A Pod of a Deployment replaced on a different Node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    pub deleted: String,
+    pub from: String,
+    pub created: String,
+    /// `None` when the replacement fits on no Node.
+    pub to: Option<String>,
+}
+
+/// Result of a dry run. Lists are sorted by Pod name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// New Pods and the Node they would be bound to (`None`: unschedulable).
+    pub created: Vec<(String, Option<String>)>,
+    pub deleted: Vec<String>,
+    /// Existing Pods whose Node would change (`None` -> some Node on bind).
+    pub bound: Vec<(String, String)>,
+    /// Deleted bound Pods paired with their Deployment's replacement, by name order.
+    pub rescheduled: Vec<Move>,
+    /// Nodes that would be marked NotReady.
+    pub nodes_not_ready: Vec<String>,
+    /// False when the passes did not settle within [`MAX_PASSES`].
+    pub converged: bool,
+}
+
+impl Plan {
+    /// Number of Pods moved from one Node to another.
+    pub fn moved(&self) -> usize {
+        self.rescheduled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty()
+            && self.deleted.is_empty()
+            && self.bound.is_empty()
+            && self.nodes_not_ready.is_empty()
+    }
+}
+
+/// Upper bound on reconcile + schedule passes; a healthy plan settles in 2-3.
+pub const MAX_PASSES: usize = 16;
+
+pub fn plan(current: &State, proposed: &Proposed) -> Plan {
+    let mut s = current.clone();
+    for d in &proposed.deployments {
+        upsert(
+            &mut s.deployments,
+            d,
+            |d| &d.metadata.name,
+            |n, o| n.status = o.status.clone(),
+        );
+    }
+    for p in &proposed.pods {
+        upsert(
+            &mut s.pods,
+            p,
+            |p| &p.metadata.name,
+            |n, o| n.status = o.status.clone(),
+        );
+    }
+    for n in &proposed.nodes {
+        upsert(
+            &mut s.nodes,
+            n,
+            |n| &n.metadata.name,
+            |n, o| n.status = o.status.clone(),
+        );
+    }
+
+    let mut out = Plan::default();
+    for _ in 0..MAX_PASSES {
+        let actions = reconcile(&s);
+        let binds = fleetr_sched::schedule(&s.nodes, &s.pods);
+        if actions.is_empty() && binds.is_empty() {
+            out.converged = true;
+            break;
+        }
+        // Apply reconcile first; binds computed above may name Pods it deleted
+        // or Nodes it marked, so schedule again next pass instead of using them.
+        if !actions.is_empty() {
+            for a in actions {
+                match a {
+                    Action::MarkNodeNotReady { node } => {
+                        s.nodes
+                            .iter_mut()
+                            .filter(|n| n.metadata.name == node)
+                            .for_each(|n| n.status.ready = false);
+                        out.nodes_not_ready.push(node);
+                    }
+                    Action::DeletePod { name } => s.pods.retain(|p| p.metadata.name != name),
+                    Action::CreatePod(p) => s.pods.push(p),
+                }
+            }
+            continue;
+        }
+        for b in binds {
+            if let Some(p) = s.pods.iter_mut().find(|p| p.metadata.name == b.pod) {
+                p.spec.node_name = Some(b.node);
+            }
+        }
+    }
+
+    let before: BTreeMap<&str, &Pod> = current
+        .pods
+        .iter()
+        .map(|p| (p.metadata.name.as_str(), p))
+        .collect();
+    let after: BTreeMap<&str, &Pod> = s
+        .pods
+        .iter()
+        .map(|p| (p.metadata.name.as_str(), p))
+        .collect();
+    for (name, p) in &after {
+        match before.get(name) {
+            None => out
+                .created
+                .push((name.to_string(), p.spec.node_name.clone())),
+            Some(old) if old.spec.node_name != p.spec.node_name => {
+                if let Some(n) = &p.spec.node_name {
+                    out.bound.push((name.to_string(), n.clone()));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let gone: Vec<&Pod> = before
+        .iter()
+        .filter(|(n, _)| !after.contains_key(*n))
+        .map(|(_, p)| *p)
+        .collect();
+    out.deleted = gone.iter().map(|p| p.metadata.name.clone()).collect();
+
+    // Pair each Deployment's deleted bound Pods with its new Pods, in name order.
+    for d in &s.deployments {
+        let mine = |p: &Pod| s.owner(p).map(|o| &o.metadata.name) == Some(&d.metadata.name);
+        let from = gone
+            .iter()
+            .filter(|p| p.spec.node_name.is_some() && mine(p));
+        let to = out.created.iter().filter(|(n, _)| mine(after[n.as_str()]));
+        for (old, (new, node)) in from.zip(to) {
+            out.rescheduled.push(Move {
+                deleted: old.metadata.name.clone(),
+                from: old.spec.node_name.clone().unwrap_or_default(),
+                created: new.clone(),
+                to: node.clone(),
+            });
+        }
+    }
+    out.rescheduled.sort_by(|a, b| a.deleted.cmp(&b.deleted));
+    out
+}
+
+fn upsert<T: Clone>(
+    list: &mut Vec<T>,
+    new: &T,
+    name: impl Fn(&T) -> &String,
+    keep_status: impl Fn(&mut T, &T),
+) {
+    let mut new = new.clone();
+    match list.iter_mut().find(|o| name(o) == name(&new)) {
+        Some(old) => {
+            keep_status(&mut new, old);
+            *old = new;
+        }
+        None => list.push(new),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetr_api::types::{
+        Container, DeploymentSpec, NodeSpec, NodeStatus, ObjectMeta, PodPhase, PodSpec, PodStatus,
+        PodTemplate, Resources,
+    };
+
+    const TTL: u64 = 10;
+
+    fn deployment(name: &str, replicas: i64) -> Deployment {
+        let app: BTreeMap<String, String> = [("app".to_string(), name.to_string())].into();
+        Deployment {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: DeploymentSpec {
+                replicas,
+                selector: app.clone(),
+                template: PodTemplate {
+                    labels: app,
+                    spec: PodSpec {
+                        containers: vec![Container {
+                            name: "main".into(),
+                            image: "oci:test".into(),
+                            resources: Resources {
+                                cpu_millis: 100,
+                                memory_bytes: 1,
+                            },
+                            ..Default::default()
+                        }],
+                        node_name: None,
+                    },
+                },
+            },
+            status: Default::default(),
+        }
+    }
+
+    fn running(name: &str, app: &str, node: &str) -> Pod {
+        let mut t = deployment(app, 1).spec.template;
+        t.spec.node_name = Some(node.into());
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                labels: t.labels,
+                ..Default::default()
+            },
+            spec: t.spec,
+            status: PodStatus {
+                phase: PodPhase::Running,
+                ready: true,
+            },
+        }
+    }
+
+    fn node(name: &str, cpu: u64) -> Node {
+        Node {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: NodeSpec {
+                capacity: Resources {
+                    cpu_millis: cpu,
+                    memory_bytes: 1 << 30,
+                },
+                unschedulable: false,
+            },
+            status: NodeStatus { ready: true },
+        }
+    }
+
+    /// Nodes n1 (1000m) and n2 (500m), both leased at t=100; web=2 on n1 and n2.
+    fn cluster() -> State {
+        State {
+            deployments: vec![deployment("web", 2)],
+            pods: vec![running("web-0", "web", "n1"), running("web-1", "web", "n2")],
+            nodes: vec![node("n1", 1000), node("n2", 500)],
+            leases: [("n1".into(), 100), ("n2".into(), 100)].into(),
+            now_ms: 100,
+            lease_ttl_ms: TTL,
+        }
+    }
+
+    fn names(v: &[(String, Option<String>)]) -> Vec<(&str, Option<&str>)> {
+        v.iter().map(|(p, n)| (p.as_str(), n.as_deref())).collect()
+    }
+
+    #[test]
+    fn no_op_change_yields_an_empty_plan_and_leaves_input_untouched() {
+        let s = cluster();
+        let before = format!("{s:?}");
+        let p = plan(&s, &Proposed::default());
+        assert!(p.is_empty() && p.converged, "{p:?}");
+        assert_eq!(p.moved(), 0);
+        // Re-applying the same Deployment (with a stale status) is also a no-op.
+        let mut same = deployment("web", 2);
+        same.status = Default::default();
+        let p = plan(
+            &s,
+            &Proposed {
+                deployments: vec![same],
+                ..Default::default()
+            },
+        );
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(format!("{s:?}"), before);
+    }
+
+    #[test]
+    fn scale_up_creates_and_binds_least_allocated_first() {
+        let p = plan(
+            &cluster(),
+            &Proposed {
+                deployments: vec![deployment("web", 4)],
+                ..Default::default()
+            },
+        );
+        // n1 has 900m free, n2 400m: web-2 -> n1 (800m left), web-3 -> n1 (700m).
+        assert_eq!(
+            names(&p.created),
+            [("web-2", Some("n1")), ("web-3", Some("n1"))]
+        );
+        assert!(p.deleted.is_empty() && p.rescheduled.is_empty() && p.converged);
+    }
+
+    #[test]
+    fn scale_down_deletes_highest_name_and_moves_nothing() {
+        let p = plan(
+            &cluster(),
+            &Proposed {
+                deployments: vec![deployment("web", 1)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.deleted, ["web-1"]);
+        assert!(p.created.is_empty());
+        assert_eq!(p.moved(), 0);
+    }
+
+    #[test]
+    fn node_loss_reschedules_its_pods_onto_live_nodes() {
+        let mut s = cluster();
+        s.now_ms = 105;
+        s.leases.insert("n2".into(), 90); // expired at 100
+        let p = plan(&s, &Proposed::default());
+        assert_eq!(p.nodes_not_ready, ["n2"]);
+        assert_eq!(p.deleted, ["web-1"]);
+        assert_eq!(names(&p.created), [("web-2", Some("n1"))]);
+        assert_eq!(
+            p.rescheduled,
+            [Move {
+                deleted: "web-1".into(),
+                from: "n2".into(),
+                created: "web-2".into(),
+                to: Some("n1".into()),
+            }]
+        );
+        assert_eq!(p.moved(), 1);
+        assert!(p.converged);
+    }
+
+    #[test]
+    fn cordoned_node_gets_no_new_pods() {
+        // Proposed Node keeps its stored status (ready) but becomes unschedulable;
+        // existing Pods stay, so nothing moves.
+        let mut cordoned = node("n1", 1000);
+        cordoned.spec.unschedulable = true;
+        cordoned.status.ready = false; // ignored: status is not applied
+        let p = plan(
+            &cluster(),
+            &Proposed {
+                nodes: vec![cordoned],
+                deployments: vec![deployment("web", 4)],
+                ..Default::default()
+            },
+        );
+        assert!(p.nodes_not_ready.is_empty() && p.deleted.is_empty());
+        // n2 has 400m free: two more 100m Pods fit there.
+        assert_eq!(
+            names(&p.created),
+            [("web-2", Some("n2")), ("web-3", Some("n2"))]
+        );
+    }
+
+    #[test]
+    fn proposed_unscheduled_pod_is_created_and_bound() {
+        let mut extra = running("solo", "solo", "x");
+        extra.spec.node_name = None;
+        extra.status = Default::default();
+        let mut s = cluster();
+        s.pods.push({
+            let mut p = extra.clone();
+            p.metadata.name = "waiting".into();
+            p
+        });
+        let p = plan(
+            &s,
+            &Proposed {
+                pods: vec![extra],
+                ..Default::default()
+            },
+        );
+        assert_eq!(names(&p.created), [("solo", Some("n1"))]);
+        assert_eq!(p.bound, [("waiting".to_string(), "n1".to_string())]);
+    }
+}

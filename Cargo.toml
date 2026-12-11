@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 fleetr-api = { git = "https://github.com/fleetr-project/fleetr-api", branch = "main" }
+fleetr-sched = { git = "https://github.com/fleetr-project/fleetr-sched", branch = "main" }

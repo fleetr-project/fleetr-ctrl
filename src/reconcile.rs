@@ -143,7 +143,7 @@ impl State {
     // overlapping Deployments whose names share the first 61+ chars (prefix
     // truncated in next_pod_name) can still fight; add an owner field to
     // ObjectMeta (fleetr-api) when Deployment deletion must cascade.
-    fn owner(&self, p: &Pod) -> Option<&Deployment> {
+    pub(crate) fn owner(&self, p: &Pod) -> Option<&Deployment> {
         self.deployments
             .iter()
             .filter(|d| {
