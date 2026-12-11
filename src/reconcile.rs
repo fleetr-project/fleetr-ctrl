@@ -134,10 +134,15 @@ impl State {
                 .is_none_or(|n| self.node_live(n))
     }
 
-    /// The Deployment that owns `p`: the first by name whose selector matches.
-    // shortcut: ownership is by selector, not an owner reference, so Pods of a
-    // deleted Deployment are orphaned and never collected; add an owner field
-    // to ObjectMeta (fleetr-api) when Deployment deletion must cascade.
+    /// The Deployment that owns `p`: among Deployments whose selector matches,
+    /// the one whose generated-name prefix (`<deployment>-<i>`) the Pod carries,
+    /// else the first by name. A Pod a Deployment created thus always stays
+    /// its own, so overlapping selectors cannot make two Deployments fight.
+    // shortcut: ownership is by selector and name, not an owner reference, so
+    // Pods of a deleted Deployment are orphaned and never collected, and two
+    // overlapping Deployments whose names share the first 61+ chars (prefix
+    // truncated in next_pod_name) can still fight; add an owner field to
+    // ObjectMeta (fleetr-api) when Deployment deletion must cascade.
     fn owner(&self, p: &Pod) -> Option<&Deployment> {
         self.deployments
             .iter()
@@ -148,7 +153,12 @@ impl State {
                         .iter()
                         .all(|(k, v)| p.metadata.labels.get(k) == Some(v))
             })
-            .min_by(|a, b| a.metadata.name.cmp(&b.metadata.name))
+            .min_by_key(|d| {
+                (
+                    !is_generated_name(&d.metadata.name, &p.metadata.name),
+                    &d.metadata.name,
+                )
+            })
     }
 
     fn owned_pods(&self, d: &Deployment) -> Vec<&Pod> {
@@ -181,6 +191,16 @@ impl State {
                 .any(|d| d.metadata.name == dep.name && self.deployment_ready(d)),
         })
     }
+}
+
+/// `pod` has the shape [`next_pod_name`] gives `deployment`'s Pods.
+fn is_generated_name(deployment: &str, pod: &str) -> bool {
+    pod.rsplit_once('-').is_some_and(|(prefix, i)| {
+        !i.is_empty()
+            && i.bytes().all(|b| b.is_ascii_digit())
+            && deployment.starts_with(prefix)
+            && (prefix.len() == deployment.len() || pod.len() == 63)
+    })
 }
 
 /// `<deployment>-<i>` with the smallest unused `i`, truncating the prefix so
@@ -488,8 +508,9 @@ mod tests {
         assert_eq!(deleted(&reconcile(&s)), ["web-2", "web-1"]);
     }
 
-    #[test]
-    fn unowned_pods_are_left_alone_and_overlaps_go_to_the_first_deployment() {
+    /// `a-wide` selects `tier=web`; `b-narrow` selects `app=b-narrow` and its
+    /// template also carries `tier=web`, so both selectors match its Pods.
+    fn overlapping() -> (Deployment, Deployment) {
         let mut wide = deployment("a-wide", 1);
         wide.spec.selector = labels(&[("tier", "web")]);
         wide.spec
@@ -502,11 +523,71 @@ mod tests {
             .template
             .labels
             .insert("tier".into(), "web".into());
-        let mut p = running("b-narrow-0", "b-narrow", "n1");
-        p.metadata.labels.insert("tier".into(), "web".into());
-        let s = state(vec![narrow, wide], vec![p, running("lone", "zzz", "n1")]);
-        // The shared Pod belongs to a-wide, so b-narrow creates its own.
-        assert_eq!(created(&reconcile(&s)), ["b-narrow-1"]);
+        assert_eq!(wide.validate(), Ok(()));
+        assert_eq!(narrow.validate(), Ok(()));
+        (wide, narrow)
+    }
+
+    #[test]
+    fn unowned_pods_are_left_alone_and_overlaps_go_by_generated_name() {
+        let (wide, narrow) = overlapping();
+        let tier = |mut p: Pod| {
+            p.metadata.labels.insert("tier".into(), "web".into());
+            p
+        };
+        let s = state(
+            vec![narrow, wide],
+            vec![
+                tier(running("b-narrow-0", "b-narrow", "n1")),
+                tier(running("shared", "b-narrow", "n1")),
+                running("lone", "zzz", "n1"),
+            ],
+        );
+        // b-narrow-0 is b-narrow's by name; `shared` falls back to the first
+        // matching Deployment by name (a-wide); `lone` matches nobody.
+        assert_eq!(s.owner(&s.pods[0]).unwrap().metadata.name, "b-narrow");
+        assert_eq!(s.owner(&s.pods[1]).unwrap().metadata.name, "a-wide");
+        assert!(s.owner(&s.pods[2]).is_none());
+        assert_eq!(reconcile(&s), []);
+    }
+
+    #[test]
+    fn overlapping_selectors_converge() {
+        let (wide, narrow) = overlapping();
+        let mut s = state(vec![wide, narrow], vec![]);
+        for _pass in 0..10 {
+            let a = reconcile(&s);
+            if a.is_empty() {
+                let names: Vec<&str> = s.pods.iter().map(|p| p.metadata.name.as_str()).collect();
+                assert_eq!(names, ["a-wide-0", "b-narrow-0"]);
+                return;
+            }
+            apply(&mut s, &a);
+            for p in &mut s.pods {
+                p.spec.node_name = Some("n1".into());
+                p.status.phase = PodPhase::Running;
+                p.status.ready = true;
+            }
+        }
+        panic!("no fixpoint: {:?}", reconcile(&s));
+    }
+
+    #[test]
+    fn generated_names_match_only_their_deployment() {
+        assert!(is_generated_name("web", "web-0"));
+        assert!(is_generated_name("web", "web-17"));
+        assert!(!is_generated_name("web", "web-"));
+        assert!(!is_generated_name("web", "web-x"));
+        assert!(!is_generated_name("web", "webx-0"));
+        assert!(!is_generated_name("we", "web-0"));
+        assert!(!is_generated_name("web", "web-1-0"));
+        assert!(is_generated_name("web-1", "web-1-0"));
+        let long = "x".repeat(63);
+        let mut used = BTreeSet::new();
+        for _ in 0..12 {
+            assert!(is_generated_name(&long, &next_pod_name(&long, &mut used)));
+        }
+        assert!(!is_generated_name(&long, "xx-0"));
     }
 
     #[test]
@@ -581,6 +662,12 @@ mod tests {
         let dep_names: Vec<String> = (0..1 + r.below(5)).map(|i| format!("d{i}")).collect();
         for (i, name) in dep_names.iter().enumerate() {
             let mut d = deployment(name, r.below(4) as i64);
+            // Every template carries tier=web; some Deployments select only that,
+            // so their selector overlaps every other Deployment's Pods.
+            d.spec.template.labels.insert("tier".into(), "web".into());
+            if r.chance(3) {
+                d.spec.selector = labels(&[("tier", "web")]);
+            }
             // Only earlier Deployments: the graph stays acyclic, as validated input would be.
             for earlier in &dep_names[..i] {
                 if r.chance(3) {
@@ -609,7 +696,16 @@ mod tests {
                     _ if node_names.is_empty() => None,
                     _ => Some(node_names[r.below(node_names.len() as u64) as usize].clone()),
                 };
-                let mut p = pod(&format!("old-{name}-{j}"), name, None, phase, r.chance(2));
+                // Generated-style names, so ownership (and the oracle's app=<name>
+                // view of it) stays with the Deployment that made the Pod.
+                let mut p = pod(
+                    &format!("{name}-{}", 10 + j),
+                    name,
+                    None,
+                    phase,
+                    r.chance(2),
+                );
+                p.metadata.labels.insert("tier".into(), "web".into());
                 p.spec.node_name = node;
                 s.pods.push(p);
             }
@@ -711,7 +807,8 @@ mod tests {
     }
 
     /// Test-side restatement of dependency readiness, written against the raw
-    /// fields (the random test gives each Deployment the distinct label app=<name>).
+    /// fields (the random test gives each Deployment's Pods the distinct label app=<name>
+    /// and generated names, so app=<name> identifies the owner even when selectors overlap).
     fn oracle_deps_ready(s: &State, d: &Deployment) -> bool {
         let node_ok = |n: &str| {
             s.nodes
