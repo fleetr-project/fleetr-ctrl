@@ -189,6 +189,9 @@ impl State {
                 .deployments
                 .iter()
                 .any(|d| d.metadata.name == dep.name && self.deployment_ready(d)),
+            // fleetr-api validation rejects `dependsOn` targets of kind Lease (a Lease has no
+            // readiness), so this is unreachable for stored objects; block defensively.
+            Kind::Lease => false,
         })
     }
 }
@@ -489,6 +492,10 @@ mod tests {
         assert_eq!(created(&reconcile(&s(Kind::Node, "n1"))), ["web-0"]);
         assert_eq!(reconcile(&s(Kind::Node, "n9")), []);
         assert_eq!(reconcile(&s(Kind::Deployment, "missing")), []);
+        // A Lease has no readiness: a dependency on one always blocks, even if the name matches
+        // a Node that is live (validation rejects it upstream; this is the defensive arm).
+        assert_eq!(reconcile(&s(Kind::Lease, "n1")), []);
+        assert_eq!(reconcile(&s(Kind::Lease, "missing")), []);
         // replicas = 0 is trivially Ready.
         let mut st = s(Kind::Deployment, "db");
         st.deployments.push(deployment("db", 0));
@@ -834,7 +841,7 @@ mod tests {
                         .count() as i64
                         >= x.spec.replicas
             }),
-            Kind::Pod => unreachable!("not generated"),
+            Kind::Pod | Kind::Lease => unreachable!("not generated"),
         })
     }
 }
