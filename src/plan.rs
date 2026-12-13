@@ -327,24 +327,31 @@ mod tests {
     }
 
     #[test]
-    fn reapplied_pod_keeps_status_and_explicit_node_name_overwrites() {
-        let mut s = cluster();
-        s.pods[1].status.ready = true;
-        let mut m = s.pods[1].clone();
+    fn reapplied_pod_keeps_its_status() {
+        let s = cluster();
+        let mut m = s.pods[0].clone();
         m.spec.node_name = None;
         m.status = Default::default();
-        // Keep-status path: a re-applied running Pod stays ready (no replacement).
-        let mut s2 = s.clone();
-        let proposed = Proposed {
-            pods: vec![m.clone()],
-            ..Default::default()
-        };
-        assert!(plan(&s2, &proposed).is_empty());
-        // An explicit different nodeName still overwrites the binding.
-        m.spec.node_name = Some("n1".into());
-        s2.pods[1].status.ready = true;
+        // Scale to 1: surplus deletion removes not-ready Pods first, so if web-0
+        // lost its ready status the plan would delete web-0 instead of web-1.
         let p = plan(
-            &s2,
+            &s,
+            &Proposed {
+                deployments: vec![deployment("web", 1)],
+                pods: vec![m],
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.deleted, ["web-1"], "{p:?}");
+    }
+
+    #[test]
+    fn reapplied_pod_with_explicit_node_name_overwrites_the_binding() {
+        let s = cluster();
+        let mut m = s.pods[1].clone();
+        m.spec.node_name = Some("n1".into());
+        let p = plan(
+            &s,
             &Proposed {
                 pods: vec![m],
                 ..Default::default()
