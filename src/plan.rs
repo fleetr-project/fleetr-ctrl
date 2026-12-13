@@ -78,7 +78,14 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
             &mut s.pods,
             p,
             |p| &p.metadata.name,
-            |n, o| n.status = o.status.clone(),
+            |n, o| {
+                n.status = o.status.clone();
+                // An unset nodeName keeps the server-set binding (apply contract,
+                // fleetr-project/fleetr-ctl#3); an explicit one overwrites it.
+                if n.spec.node_name.is_none() {
+                    n.spec.node_name = o.spec.node_name.clone();
+                }
+            },
         );
     }
     for n in &proposed.nodes {
@@ -299,6 +306,51 @@ mod tests {
         );
         assert!(p.is_empty(), "{p:?}");
         assert_eq!(format!("{s:?}"), before);
+    }
+
+    #[test]
+    fn reapply_bound_pod_manifest_is_a_no_op() {
+        let s = cluster();
+        let mut m = s.pods[1].clone();
+        assert_eq!(m.spec.node_name.as_deref(), Some("n2"));
+        m.spec.node_name = None;
+        m.status = Default::default();
+        let p = plan(
+            &s,
+            &Proposed {
+                pods: vec![m],
+                ..Default::default()
+            },
+        );
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(p.moved(), 0);
+    }
+
+    #[test]
+    fn reapplied_pod_keeps_status_and_explicit_node_name_overwrites() {
+        let mut s = cluster();
+        s.pods[1].status.ready = true;
+        let mut m = s.pods[1].clone();
+        m.spec.node_name = None;
+        m.status = Default::default();
+        // Keep-status path: a re-applied running Pod stays ready (no replacement).
+        let mut s2 = s.clone();
+        let proposed = Proposed {
+            pods: vec![m.clone()],
+            ..Default::default()
+        };
+        assert!(plan(&s2, &proposed).is_empty());
+        // An explicit different nodeName still overwrites the binding.
+        m.spec.node_name = Some("n1".into());
+        s2.pods[1].status.ready = true;
+        let p = plan(
+            &s2,
+            &Proposed {
+                pods: vec![m],
+                ..Default::default()
+            },
+        );
+        assert_eq!(p.bound, [("web-1".to_string(), "n1".to_string())], "{p:?}");
     }
 
     #[test]
