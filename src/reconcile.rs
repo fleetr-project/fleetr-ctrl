@@ -222,6 +222,7 @@ impl State {
         self.volumes.iter().any(|v| {
             v.metadata.name == name
                 && v.spec.nodes.as_ref().is_some_and(|chain| {
+                    // Defensive: fleetr-api validation already requires replicas >= 1.
                     !chain.is_empty()
                         && chain.len() as u64 == v.spec.replicas
                         && chain.iter().all(|n| self.node_live(n))
