@@ -192,6 +192,9 @@ impl State {
             // fleetr-api validation rejects `dependsOn` targets of kind Lease (a Lease has no
             // readiness), so this is unreachable for stored objects; block defensively.
             Kind::Lease => false,
+            // shortcut: Volume and VolumeClaim readiness is defined in a later Issue; block until
+            // then. Revisit when the volume controller exists.
+            Kind::Volume | Kind::VolumeClaim => false,
         })
     }
 }
@@ -496,6 +499,9 @@ mod tests {
         // a Node that is live (validation rejects it upstream; this is the defensive arm).
         assert_eq!(reconcile(&s(Kind::Lease, "n1")), []);
         assert_eq!(reconcile(&s(Kind::Lease, "missing")), []);
+        // Volume readiness is not defined yet: a dependency on one blocks.
+        assert_eq!(reconcile(&s(Kind::Volume, "data")), []);
+        assert_eq!(reconcile(&s(Kind::VolumeClaim, "data")), []);
         // replicas = 0 is trivially Ready.
         let mut st = s(Kind::Deployment, "db");
         st.deployments.push(deployment("db", 0));
@@ -841,7 +847,9 @@ mod tests {
                         .count() as i64
                         >= x.spec.replicas
             }),
-            Kind::Pod | Kind::Lease => unreachable!("not generated"),
+            Kind::Pod | Kind::Lease | Kind::Volume | Kind::VolumeClaim => {
+                unreachable!("not generated")
+            }
         })
     }
 }
