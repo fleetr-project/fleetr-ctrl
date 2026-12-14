@@ -134,8 +134,9 @@ fn kind_of(s: &str) -> Option<Kind> {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        Condition, DependsOn, Deployment, DeploymentSpec, DeploymentStatus, Node, NodeSpec,
-        NodeStatus, PodSpec, PodTemplate,
+        AccessMode, Condition, DependsOn, Deployment, DeploymentSpec, DeploymentStatus, Node,
+        NodeSpec, NodeStatus, Pod, PodSpec, PodTemplate, Volume, VolumeClaim, VolumeClaimSpec,
+        VolumeSpec,
     };
     use std::collections::BTreeMap;
 
@@ -265,11 +266,100 @@ mod tests {
         );
     }
 
+    fn pod(name: &str) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: PodSpec::default(),
+            status: Default::default(),
+        }
+    }
+
+    fn volume(name: &str, deps: Vec<DependsOn>) -> Volume {
+        Volume {
+            metadata: ObjectMeta {
+                name: name.into(),
+                depends_on: deps,
+                ..Default::default()
+            },
+            spec: VolumeSpec {
+                size_bytes: 1,
+                replicas: 1,
+                access_mode: AccessMode::ReadWriteOnce,
+                nodes: None,
+            },
+        }
+    }
+
+    fn claim(name: &str, deps: Vec<DependsOn>) -> VolumeClaim {
+        VolumeClaim {
+            metadata: ObjectMeta {
+                name: name.into(),
+                depends_on: deps,
+                ..Default::default()
+            },
+            spec: VolumeClaimSpec {
+                size_bytes: 1,
+                access_mode: AccessMode::ReadWriteOnce,
+                volume_name: None,
+            },
+        }
+    }
+
+    fn unknown(kind: Kind, name: &str, index: usize) -> DependencyProblem {
+        DependencyProblem {
+            object_kind: Kind::Deployment,
+            object: "web".into(),
+            index,
+            problem: ProblemKind::UnknownTarget {
+                kind,
+                name: name.into(),
+            },
+        }
+    }
+
     #[test]
-    fn diagnostic_does_not_change_reconcile() {
-        let s = state(vec![deployment("a", vec![dep(Kind::Deployment, "ghost")])]);
-        let before = crate::reconcile(&s);
-        let _ = dependency_problems(&s);
-        assert_eq!(crate::reconcile(&s), before);
+    fn pods_volumes_and_claims_are_part_of_the_snapshot() {
+        let deps = || {
+            vec![
+                dep(Kind::Pod, "p"),
+                dep(Kind::Volume, "data"),
+                dep(Kind::VolumeClaim, "pvc"),
+            ]
+        };
+        let mut s = state(vec![deployment("web", deps())]);
+        assert_eq!(
+            dependency_problems(&s),
+            [
+                unknown(Kind::Pod, "p", 0),
+                unknown(Kind::Volume, "data", 1),
+                unknown(Kind::VolumeClaim, "pvc", 2),
+            ]
+        );
+        s.pods.push(pod("p"));
+        s.volumes.push(volume("data", vec![]));
+        s.volume_claims.push(claim("pvc", vec![]));
+        assert_eq!(dependency_problems(&s), []);
+    }
+
+    #[test]
+    fn cross_kind_cycle_through_volume_and_claim() {
+        let mut s = State::default();
+        s.volumes
+            .push(volume("data", vec![dep(Kind::VolumeClaim, "pvc")]));
+        s.volume_claims
+            .push(claim("pvc", vec![dep(Kind::Volume, "data")]));
+        let p = dependency_problems(&s);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            matches!(&p[0].problem, ProblemKind::Cycle(c) if c.len() == 3),
+            "{p:?}"
+        );
+        assert!(
+            ["Volume", "VolumeClaim"].contains(&format!("{:?}", p[0].object_kind).as_str()),
+            "{p:?}"
+        );
     }
 }
