@@ -8,7 +8,7 @@
 //! result against the input.
 
 use crate::reconcile::{reconcile, Action, State};
-use fleetr_api::types::{Deployment, Node, Pod};
+use fleetr_api::types::{Deployment, DeploymentStatus, Node, Pod};
 use std::collections::BTreeMap;
 
 /// Objects a change would create or replace, matched by name within a kind.
@@ -119,6 +119,20 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
                     }
                     Action::DeletePod { name } => s.pods.retain(|p| p.metadata.name != name),
                     Action::CreatePod(p) => s.pods.push(p),
+                    Action::UpdateDeploymentStatus {
+                        name,
+                        replicas,
+                        ready_replicas,
+                    } => s
+                        .deployments
+                        .iter_mut()
+                        .filter(|d| d.metadata.name == name)
+                        .for_each(|d| {
+                            d.status = DeploymentStatus {
+                                replicas,
+                                ready_replicas,
+                            }
+                        }),
                 }
             }
             continue;
