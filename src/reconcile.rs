@@ -18,8 +18,14 @@
 //! 4. Missing Pods are created only when every `dependsOn` target is Ready
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
 //!    Node: live). Scale-down and cleanup are never gated.
+//! 5. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
+//!    number of live owned Pods and `readyReplicas` the live owned Pods that
+//!    are Ready (the same `pod_live` test as above, so a dead Pod awaiting
+//!    deletion does not count). An [`Action::UpdateDeploymentStatus`] is
+//!    emitted only when those counts differ from `status`, so a steady cluster
+//!    produces no writes.
 
-use fleetr_api::types::{Deployment, Kind, Node, ObjectMeta, Pod, PodPhase};
+use fleetr_api::types::{Deployment, DeploymentStatus, Kind, Node, ObjectMeta, Pod, PodPhase};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,10 +53,17 @@ pub enum Action {
         name: String,
     },
     CreatePod(Pod),
+    /// Set the Deployment's `status` to these observed counts (rule 5).
+    UpdateDeploymentStatus {
+        name: String,
+        replicas: u64,
+        ready_replicas: u64,
+    },
 }
 
 /// Compute the actions for one reconcile pass. Output order is deterministic:
-/// Node marks (by name), then per Deployment (by name) deletes, then creates.
+/// Node marks (by name), then per Deployment (by name) deletes, then creates,
+/// then the status update.
 pub fn reconcile(s: &State) -> Vec<Action> {
     let mut actions = Vec::new();
 
@@ -79,6 +92,10 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 name: p.metadata.name.clone(),
             });
         }
+        let observed = DeploymentStatus {
+            replicas: live.len() as u64,
+            ready_replicas: live.iter().filter(|p| p.status.ready).count() as u64,
+        };
         let want = d.spec.replicas.max(0) as usize;
         if live.len() > want {
             live.sort_by_key(|p| {
@@ -106,6 +123,13 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                     status: Default::default(),
                 }));
             }
+        }
+        if d.status != observed {
+            actions.push(Action::UpdateDeploymentStatus {
+                name: d.metadata.name.clone(),
+                replicas: observed.replicas,
+                ready_replicas: observed.ready_replicas,
+            });
         }
     }
     actions
@@ -326,6 +350,13 @@ mod tests {
         }
     }
 
+    /// `reconcile` minus the status writes, for tests about Pod and Node actions.
+    fn reconcile_pods(s: &State) -> Vec<Action> {
+        let mut a = reconcile(s);
+        a.retain(|x| !matches!(x, Action::UpdateDeploymentStatus { .. }));
+        a
+    }
+
     fn created(a: &[Action]) -> Vec<&str> {
         a.iter()
             .filter_map(|a| match a {
@@ -359,12 +390,56 @@ mod tests {
     }
 
     #[test]
+    fn status_counts_live_and_ready_pods_and_is_written_once() {
+        let mut s = state(
+            vec![deployment("web", 2)],
+            vec![running("web-0", "web", "n1"), running("web-1", "web", "n1")],
+        );
+        let a = reconcile(&s);
+        assert_eq!(status_updates(&a), [("web", 2, 2)]);
+        assert_eq!(a.len(), 1, "only the status write: {a:?}");
+        apply(&mut s, &a);
+        assert_eq!(reconcile(&s), [], "second pass writes nothing");
+    }
+
+    #[test]
+    fn status_excludes_dead_pods_and_counts_unready_pods_only_as_replicas() {
+        let mut d = deployment("web", 3);
+        d.status = DeploymentStatus {
+            replicas: 3,
+            ready_replicas: 3,
+        };
+        let s = state(
+            vec![d],
+            vec![
+                running("web-0", "web", "n1"),
+                pod("web-1", "web", Some("n1"), PodPhase::Running, false),
+                pod("web-2", "web", Some("n1"), PodPhase::Failed, false),
+            ],
+        );
+        let a = reconcile(&s);
+        assert_eq!(deleted(&a), ["web-2"]);
+        assert_eq!(status_updates(&a), [("web", 2, 1)]);
+    }
+
+    #[test]
+    fn matching_status_emits_no_status_action() {
+        let mut d = deployment("web", 1);
+        d.status = DeploymentStatus {
+            replicas: 1,
+            ready_replicas: 1,
+        };
+        let s = state(vec![d], vec![running("web-0", "web", "n1")]);
+        assert_eq!(reconcile(&s), []);
+    }
+
+    #[test]
     fn steady_state_is_a_no_op_and_names_skip_taken_ones() {
         let s = state(
             vec![deployment("web", 2)],
             vec![running("web-0", "web", "n1"), running("web-1", "web", "n1")],
         );
-        assert_eq!(reconcile(&s), []);
+        assert_eq!(reconcile_pods(&s), []);
         // web-1 is taken by a Pod of another app; the replacement gets web-2.
         let s = state(
             vec![deployment("web", 2)],
@@ -387,7 +462,7 @@ mod tests {
         assert_eq!(deleted(&reconcile(&s)), ["web-3", "web-2", "web-1"]);
         let mut s = s;
         s.deployments[0].spec.replicas = 0;
-        assert_eq!(reconcile(&s).len(), 4);
+        assert_eq!(reconcile_pods(&s).len(), 4);
     }
 
     #[test]
@@ -432,7 +507,7 @@ mod tests {
         // One millisecond earlier the lease is still fresh.
         s.now_ms -= 1;
         assert_eq!(
-            reconcile(&s),
+            reconcile_pods(&s),
             [Action::MarkNodeNotReady { node: "n3".into() }]
         );
     }
@@ -468,7 +543,7 @@ mod tests {
                 pod("db-1", "db", Some("n1"), PodPhase::Running, false),
             ],
         );
-        assert_eq!(reconcile(&s), []);
+        assert_eq!(reconcile_pods(&s), []);
         s.pods[1].status.ready = true;
         assert_eq!(created(&reconcile(&s)), ["web-0"]);
         // A ready Pod on a dead node does not count.
@@ -562,7 +637,7 @@ mod tests {
         assert_eq!(s.owner(&s.pods[0]).unwrap().metadata.name, "b-narrow");
         assert_eq!(s.owner(&s.pods[1]).unwrap().metadata.name, "a-wide");
         assert!(s.owner(&s.pods[2]).is_none());
-        assert_eq!(reconcile(&s), []);
+        assert_eq!(reconcile_pods(&s), []);
     }
 
     #[test]
@@ -656,8 +731,33 @@ mod tests {
                     assert_eq!(p.validate(), Ok(()));
                     s.pods.push(p.clone());
                 }
+                Action::UpdateDeploymentStatus {
+                    name,
+                    replicas,
+                    ready_replicas,
+                } => {
+                    let d = s.deployments.iter_mut().find(|d| &d.metadata.name == name);
+                    let d = d.expect("updated deployment exists");
+                    d.status = DeploymentStatus {
+                        replicas: *replicas,
+                        ready_replicas: *ready_replicas,
+                    };
+                }
             }
         }
+    }
+
+    fn status_updates(a: &[Action]) -> Vec<(&str, u64, u64)> {
+        a.iter()
+            .filter_map(|a| match a {
+                Action::UpdateDeploymentStatus {
+                    name,
+                    replicas,
+                    ready_replicas,
+                } => Some((name.as_str(), *replicas, *ready_replicas)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn random_state(r: &mut Rng) -> (State, Vec<String>) {
@@ -750,11 +850,17 @@ mod tests {
                 }
                 let mut after = s.clone();
                 apply(&mut after, &a);
-                assert_eq!(
-                    reconcile(&after),
-                    [],
-                    "seed {seed}: applying the actions reaches a fixpoint"
+                // Status mirrors the Pods observed now, so the Pod changes of this
+                // pass may leave one more status write; applying it must settle.
+                let again = reconcile(&after);
+                assert!(
+                    again
+                        .iter()
+                        .all(|x| matches!(x, Action::UpdateDeploymentStatus { .. })),
+                    "seed {seed}: applying the actions reaches a fixpoint, got {again:?}"
                 );
+                apply(&mut after, &again);
+                assert_eq!(reconcile(&after), [], "seed {seed}: status writes settle");
 
                 // World step: time passes, live agents renew and report Ready,
                 // the scheduler binds, bound Pods start, then become Ready.
@@ -794,6 +900,21 @@ mod tests {
                 }
             }
             assert!(converged, "seed {seed} did not converge");
+            for d in &s.deployments {
+                let owned = s.owned_pods(d);
+                assert_eq!(
+                    d.status.replicas,
+                    owned.len() as u64,
+                    "seed {seed}: {} status.replicas",
+                    d.metadata.name
+                );
+                assert_eq!(
+                    d.status.ready_replicas,
+                    owned.iter().filter(|p| p.status.ready).count() as u64,
+                    "seed {seed}: {} status.readyReplicas",
+                    d.metadata.name
+                );
+            }
 
             // At quiescence every Deployment whose dependencies are Ready has
             // exactly `replicas` live Pods, and they are all Ready if a node lives.
