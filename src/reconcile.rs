@@ -18,6 +18,8 @@
 //! 4. Missing Pods are created only when every `dependsOn` target is Ready
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
 //!    Node: live). Scale-down and cleanup are never gated.
+//!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
+//!    (use `nodeSelector` to constrain placement).
 //! 5. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
 //!    number of live owned Pods and `readyReplicas` the live owned Pods that
 //!    are Ready (the same `pod_live` test as above, so a dead Pod awaiting
@@ -113,13 +115,18 @@ pub fn reconcile(s: &State) -> Vec<Action> {
         } else if live.len() < want && s.dependencies_ready(&d.metadata) {
             for _ in live.len()..want {
                 let name = next_pod_name(&d.metadata.name, &mut used);
+                let mut spec = d.spec.template.spec.clone();
+                // Placement is the scheduler's job: a template `nodeName`
+                // would skip filter/score/capacity and, for a missing Node,
+                // make reconcile delete and recreate the Pod forever.
+                spec.node_name = None;
                 actions.push(Action::CreatePod(Pod {
                     metadata: ObjectMeta {
                         name,
                         labels: d.spec.template.labels.clone(),
                         ..Default::default()
                     },
-                    spec: d.spec.template.spec.clone(),
+                    spec,
                     status: Default::default(),
                 }));
             }
@@ -373,6 +380,47 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn template_node_name_is_cleared_on_created_pods() {
+        let mut d = deployment("web", 2);
+        d.spec.template.spec.node_name = Some("n1".into());
+        d.spec
+            .template
+            .spec
+            .node_selector
+            .insert("disk".into(), "ssd".into());
+        let a = reconcile(&state(vec![d.clone()], vec![]));
+        assert_eq!(created(&a), ["web-0", "web-1"]);
+        for act in &a {
+            if let Action::CreatePod(p) = act {
+                assert_eq!(p.spec.node_name, None);
+                let mut want = d.spec.template.spec.clone();
+                want.node_name = None;
+                assert_eq!(p.spec, want, "other template fields are preserved");
+            }
+        }
+    }
+
+    #[test]
+    fn template_naming_missing_node_does_not_churn() {
+        let mut d = deployment("web", 2);
+        d.spec.template.spec.node_name = Some("ghost".into());
+        let mut s = state(vec![d], vec![]);
+        for act in reconcile(&s) {
+            if let Action::CreatePod(p) = act {
+                s.pods.push(p);
+            }
+        }
+        assert_eq!(s.pods.len(), 2);
+        let again = reconcile(&s);
+        assert!(
+            !again
+                .iter()
+                .any(|x| matches!(x, Action::DeletePod { .. } | Action::CreatePod(_))),
+            "{again:?}"
+        );
     }
 
     #[test]
@@ -781,6 +829,10 @@ mod tests {
             d.spec.template.labels.insert("tier".into(), "web".into());
             if r.chance(3) {
                 d.spec.selector = labels(&[("tier", "web")]);
+            }
+            // Some templates pin a Node (existing or not); reconcile must ignore it.
+            if r.chance(3) {
+                d.spec.template.spec.node_name = Some(format!("n{}", r.below(6)));
             }
             // Only earlier Deployments: the graph stays acyclic, as validated input would be.
             for earlier in &dep_names[..i] {
