@@ -291,6 +291,8 @@ mod tests {
             deployments: vec![deployment("web", 2)],
             pods: vec![running("web-0", "web", "n1"), running("web-1", "web", "n2")],
             nodes: vec![node("n1", 1000), node("n2", 500)],
+            volumes: vec![],
+            volume_claims: vec![],
             leases: [("n1".into(), 100), ("n2".into(), 100)].into(),
             now_ms: 100,
             lease_ttl_ms: TTL,
