@@ -17,7 +17,8 @@
 //!    by name, highest first.
 //! 4. Missing Pods are created only when every `dependsOn` target is Ready
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
-//!    Node: live). Scale-down and cleanup are never gated.
+//!    Node: live; Volume: replica chain set and fully live; VolumeClaim: bound to
+//!    a Ready Volume). Scale-down and cleanup are never gated.
 //!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
 //!    (use `nodeSelector` to constrain placement).
 //! 5. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
@@ -27,7 +28,9 @@
 //!    emitted only when those counts differ from `status`, so a steady cluster
 //!    produces no writes.
 
-use fleetr_api::types::{Deployment, DeploymentStatus, Kind, Node, ObjectMeta, Pod, PodPhase};
+use fleetr_api::types::{
+    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, Pod, PodPhase, Volume, VolumeClaim,
+};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +40,8 @@ pub struct State {
     pub deployments: Vec<Deployment>,
     pub pods: Vec<Pod>,
     pub nodes: Vec<Node>,
+    pub volumes: Vec<Volume>,
+    pub volume_claims: Vec<VolumeClaim>,
     /// Last lease renewal time per Node name, on the caller's clock (ms).
     pub leases: BTreeMap<String, u64>,
     pub now_ms: u64,
@@ -208,6 +213,22 @@ impl State {
         ready >= d.spec.replicas.max(0) as usize
     }
 
+    /// A Volume is Ready when it exists, its replica chain `spec.nodes` is set
+    /// with exactly `spec.replicas` entries, and every Node in the chain is live.
+    // shortcut: Volume has no status field yet, so readiness is derived from the
+    // chain and Node liveness only; it cannot tell whether replicas are in sync.
+    // Replace this with the volume status once fleetr-api/fleetr-volume define one.
+    fn volume_ready(&self, name: &str) -> bool {
+        self.volumes.iter().any(|v| {
+            v.metadata.name == name
+                && v.spec.nodes.as_ref().is_some_and(|chain| {
+                    !chain.is_empty()
+                        && chain.len() as u64 == v.spec.replicas
+                        && chain.iter().all(|n| self.node_live(n))
+                })
+        })
+    }
+
     /// Every `dependsOn` target exists and is Ready. Unknown targets block.
     fn dependencies_ready(&self, m: &ObjectMeta) -> bool {
         m.depends_on.iter().all(|dep| match dep.kind {
@@ -223,9 +244,14 @@ impl State {
             // fleetr-api validation rejects `dependsOn` targets of kind Lease (a Lease has no
             // readiness), so this is unreachable for stored objects; block defensively.
             Kind::Lease => false,
-            // shortcut: Volume and VolumeClaim readiness is defined in a later Issue; block until
-            // then. Revisit when the volume controller exists.
-            Kind::Volume | Kind::VolumeClaim => false,
+            Kind::Volume => self.volume_ready(&dep.name),
+            Kind::VolumeClaim => self.volume_claims.iter().any(|c| {
+                c.metadata.name == dep.name
+                    && c.spec
+                        .volume_name
+                        .as_deref()
+                        .is_some_and(|v| self.volume_ready(v))
+            }),
         })
     }
 }
@@ -259,8 +285,8 @@ fn next_pod_name(deployment: &str, used: &mut BTreeSet<String>) -> String {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        Condition, Container, DependsOn, DeploymentSpec, NodeSpec, NodeStatus, PodSpec, PodStatus,
-        PodTemplate,
+        AccessMode, Condition, Container, DependsOn, DeploymentSpec, NodeSpec, NodeStatus, PodSpec,
+        PodStatus, PodTemplate, VolumeClaimSpec, VolumeSpec,
     };
 
     const TTL: u64 = 10;
@@ -343,6 +369,8 @@ mod tests {
             deployments,
             pods,
             nodes: vec![node("n1", true)],
+            volumes: vec![],
+            volume_claims: vec![],
             leases: BTreeMap::new(),
             now_ms: 100,
             lease_ttl_ms: TTL,
@@ -622,13 +650,104 @@ mod tests {
         // a Node that is live (validation rejects it upstream; this is the defensive arm).
         assert_eq!(reconcile(&s(Kind::Lease, "n1")), []);
         assert_eq!(reconcile(&s(Kind::Lease, "missing")), []);
-        // Volume readiness is not defined yet: a dependency on one blocks.
+        // Absent Volume / VolumeClaim blocks (readiness: see the volume tests).
         assert_eq!(reconcile(&s(Kind::Volume, "data")), []);
         assert_eq!(reconcile(&s(Kind::VolumeClaim, "data")), []);
         // replicas = 0 is trivially Ready.
         let mut st = s(Kind::Deployment, "db");
         st.deployments.push(deployment("db", 0));
         assert_eq!(created(&reconcile(&st)), ["web-0"]);
+    }
+
+    fn volume(name: &str, replicas: u64, chain: Option<&[&str]>) -> Volume {
+        Volume {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: VolumeSpec {
+                size_bytes: 1 << 20,
+                replicas,
+                access_mode: AccessMode::ReadWriteOnce,
+                nodes: chain.map(|c| c.iter().map(|n| n.to_string()).collect()),
+            },
+        }
+    }
+
+    fn claim(name: &str, volume: Option<&str>) -> VolumeClaim {
+        VolumeClaim {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: VolumeClaimSpec {
+                size_bytes: 1 << 20,
+                access_mode: AccessMode::ReadWriteOnce,
+                volume_name: volume.map(Into::into),
+            },
+        }
+    }
+
+    /// Nodes n1 (live) and n2 (Ready but no lease, so dead); web depends on `kind/dep`.
+    fn volume_state(kind: Kind, dep: &str) -> State {
+        let mut s = state(vec![needs(deployment("web", 1), kind, dep)], vec![]);
+        s.nodes.push(node("n2", true));
+        s
+    }
+
+    #[test]
+    fn depends_on_volume_needs_a_full_live_chain() {
+        let starts = |v: Volume| {
+            let mut s = volume_state(Kind::Volume, "data");
+            s.volumes.push(v);
+            !created(&reconcile(&s)).is_empty()
+        };
+        assert!(starts(volume("data", 1, Some(&["n1"]))));
+        assert!(!starts(volume("data", 1, None)), "chain unset");
+        assert!(!starts(volume("data", 2, Some(&["n1"]))), "chain too short");
+        assert!(
+            !starts(volume("data", 1, Some(&["n1", "n1"]))),
+            "chain too long"
+        );
+        assert!(
+            !starts(volume("data", 2, Some(&["n1", "n2"]))),
+            "n2 has no lease"
+        );
+        assert!(
+            !starts(volume("data", 2, Some(&["n1", "n9"]))),
+            "unknown node"
+        );
+        assert!(!starts(volume("other", 1, Some(&["n1"]))), "wrong name");
+        // A dead node in the chain blocks even after it was Ready: expire n1's lease.
+        let mut s = volume_state(Kind::Volume, "data");
+        s.volumes.push(volume("data", 1, Some(&["n1"])));
+        s.now_ms = 100 + TTL;
+        assert_eq!(created(&reconcile(&s)), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn depends_on_volume_claim_needs_a_bound_ready_volume() {
+        let starts = |c: VolumeClaim, v: Vec<Volume>| {
+            let mut s = volume_state(Kind::VolumeClaim, "pvc");
+            s.volume_claims.push(c);
+            s.volumes = v;
+            !created(&reconcile(&s)).is_empty()
+        };
+        let ready = || volume("data", 1, Some(&["n1"]));
+        assert!(starts(claim("pvc", Some("data")), vec![ready()]));
+        assert!(!starts(claim("pvc", None), vec![ready()]), "unbound");
+        assert!(
+            !starts(claim("pvc", Some("gone")), vec![ready()]),
+            "volume absent"
+        );
+        assert!(
+            !starts(claim("pvc", Some("data")), vec![volume("data", 1, None)]),
+            "volume not ready"
+        );
+        assert!(
+            !starts(claim("other", Some("data")), vec![ready()]),
+            "wrong name"
+        );
     }
 
     #[test]
