@@ -344,7 +344,7 @@ mod tests {
         assert!(p.converged, "{p:?}");
         assert_eq!(p.deleted, ["gone-0", "web-0", "web-1"]);
         assert_eq!(names(&p.created).len(), 2, "{p:?}");
-        // Applying the same plan again finds nothing left to collect.
+        // Planning is pure: the same unchanged input gives the same plan.
         let after = plan(&s, &Proposed::default());
         assert_eq!(after, p, "dry run does not touch its input");
     }

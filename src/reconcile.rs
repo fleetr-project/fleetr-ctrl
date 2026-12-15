@@ -1378,6 +1378,31 @@ mod tests {
     }
 
     #[test]
+    fn pod_owned_by_another_kind_is_neither_collected_nor_adopted() {
+        for deployment_exists in [true, false] {
+            let mut p = running("web-0", "web", "n1");
+            p.metadata.owner = Some(OwnerRef {
+                kind: Kind::Node,
+                name: "web".into(),
+                incarnation: 0,
+            });
+            let ds = if deployment_exists {
+                vec![deployment("web", 1)]
+            } else {
+                vec![]
+            };
+            let mut s = state(ds, vec![p]);
+            s.created_revs.insert("web".into(), 0);
+            let a = reconcile_pods(&s);
+            assert!(deleted(&a).is_empty(), "exists={deployment_exists}: {a:?}");
+            // Not web's Pod although its labels and name match: it is not counted, so
+            // web gets its own Pod.
+            assert!(s.owner(&s.pods[0]).is_none());
+            assert_eq!(created(&a).len(), usize::from(deployment_exists));
+        }
+    }
+
+    #[test]
     fn legacy_pod_of_a_missing_deployment_is_not_collected() {
         let s = state(vec![], vec![running("x-0", "x", "n1")]);
         assert_eq!(reconcile_pods(&s), []);
