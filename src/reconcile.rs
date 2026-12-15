@@ -21,7 +21,22 @@
 //!    a Ready Volume). Scale-down and cleanup are never gated.
 //!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
 //!    (use `nodeSelector` to constrain placement).
-//! 5. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
+//! 5. Rolling update. A live owned Pod is *outdated* when its labels differ from
+//!    `template.labels` or its spec differs from `template.spec`, ignoring
+//!    `spec.node_name` (set by the scheduler's bind) and status. While outdated
+//!    Pods exist, a pass is one availability-first step with a surge of at most one Pod:
+//!    - Outdated Pods that are not Ready serve nothing and are deleted.
+//!    - Ready outdated Pods are deleted only as far as the Ready live count
+//!      stays at least `replicas` (so once `replicas` current Pods are Ready,
+//!      every outdated Pod goes).
+//!    - Replacements are created from the template while current Pods are
+//!      fewer than `replicas`, up to `replicas + 1` live Pods in total (a
+//!      surge of one), and only when `dependsOn` is satisfied (the scale-up gate). A replacement that never
+//!      becomes Ready therefore parks the rollout: no more creates, no deletes
+//!      of Ready outdated Pods, no churn.
+//!    - A scale-down during a rollout deletes outdated Pods first.
+//!    - Dead-Pod cleanup is never gated by rollout state.
+//! 6. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
 //!    number of live owned Pods and `readyReplicas` the live owned Pods that
 //!    are Ready (the same `pod_live` test as above, so a dead Pod awaiting
 //!    deletion does not count). An [`Action::UpdateDeploymentStatus`] is
@@ -104,37 +119,92 @@ pub fn reconcile(s: &State) -> Vec<Action> {
             ready_replicas: live.iter().filter(|p| p.status.ready).count() as u64,
         };
         let want = d.spec.replicas.max(0) as usize;
-        if live.len() > want {
-            live.sort_by_key(|p| {
-                (
-                    p.spec.node_name.is_some(),
-                    p.status.ready,
-                    Reverse(p.metadata.name.as_str()),
-                )
-            });
-            for p in &live[..live.len() - want] {
-                actions.push(Action::DeletePod {
-                    name: p.metadata.name.clone(),
+        let outdated: Vec<&Pod> = live
+            .iter()
+            .copied()
+            .filter(|p| !pod_matches_template(p, d))
+            .collect();
+        let mut doomed: Vec<&Pod> = Vec::new();
+        let mut create = 0;
+        if outdated.is_empty() {
+            if live.len() > want {
+                live.sort_by_key(|p| {
+                    (
+                        p.spec.node_name.is_some(),
+                        p.status.ready,
+                        Reverse(p.metadata.name.as_str()),
+                    )
                 });
+                doomed.extend(&live[..live.len() - want]);
+            } else if live.len() < want && s.dependencies_ready(&d.metadata) {
+                create = want - live.len();
             }
-        } else if live.len() < want && s.dependencies_ready(&d.metadata) {
-            for _ in live.len()..want {
-                let name = next_pod_name(&d.metadata.name, &mut used);
-                let mut spec = d.spec.template.spec.clone();
-                // Placement is the scheduler's job: a template `nodeName`
-                // would skip filter/score/capacity and, for a missing Node,
-                // make reconcile delete and recreate the Pod forever.
-                spec.node_name = None;
-                actions.push(Action::CreatePod(Pod {
-                    metadata: ObjectMeta {
-                        name,
-                        labels: d.spec.template.labels.clone(),
-                        ..Default::default()
-                    },
-                    spec,
-                    status: Default::default(),
-                }));
+        } else {
+            // Rolling update (rule 5). Not-ready outdated Pods first, then
+            // Ready ones while the Ready count stays at `want`, highest name first.
+            let mut deletable = live
+                .iter()
+                .filter(|p| p.status.ready)
+                .count()
+                .saturating_sub(want);
+            let mut old = outdated.clone();
+            old.sort_by_key(|p| (p.status.ready, Reverse(p.metadata.name.as_str())));
+            for p in old {
+                if !p.status.ready {
+                    doomed.push(p);
+                } else if deletable > 0 {
+                    deletable -= 1;
+                    doomed.push(p);
+                }
             }
+            let mut rest: Vec<&Pod> = live
+                .iter()
+                .copied()
+                .filter(|p| !doomed.iter().any(|q| std::ptr::eq(*q, *p)))
+                .collect();
+            // Surplus beyond the one-Pod surge (a scale-down mid-rollout):
+            // outdated Pods go before current ones.
+            if rest.len() > want + 1 {
+                rest.sort_by_key(|p| {
+                    (
+                        pod_matches_template(p, d),
+                        p.spec.node_name.is_some(),
+                        p.status.ready,
+                        Reverse(p.metadata.name.as_str()),
+                    )
+                });
+                let extra = rest.len() - (want + 1);
+                doomed.extend(rest.drain(..extra));
+            }
+            let current_left = rest.iter().filter(|p| pod_matches_template(p, d)).count();
+            if s.dependencies_ready(&d.metadata) {
+                // Fill up to `want` current Pods without exceeding the surge cap,
+                // so applying the actions leaves nothing more to do.
+                create =
+                    (want.saturating_sub(current_left)).min((want + 1).saturating_sub(rest.len()));
+            }
+        }
+        for p in doomed {
+            actions.push(Action::DeletePod {
+                name: p.metadata.name.clone(),
+            });
+        }
+        for _ in 0..create {
+            let name = next_pod_name(&d.metadata.name, &mut used);
+            let mut spec = d.spec.template.spec.clone();
+            // Placement is the scheduler's job: a template `nodeName`
+            // would skip filter/score/capacity and, for a missing Node,
+            // make reconcile delete and recreate the Pod forever.
+            spec.node_name = None;
+            actions.push(Action::CreatePod(Pod {
+                metadata: ObjectMeta {
+                    name,
+                    labels: d.spec.template.labels.clone(),
+                    ..Default::default()
+                },
+                spec,
+                status: Default::default(),
+            }));
         }
         if d.status != observed {
             actions.push(Action::UpdateDeploymentStatus {
@@ -204,6 +274,13 @@ impl State {
             .collect()
     }
 
+    /// Whether any live Pod owned by `d` is outdated (see [`reconcile`], rule 5).
+    pub(crate) fn rolling_out(&self, d: &Deployment) -> bool {
+        self.owned_pods(d)
+            .into_iter()
+            .any(|p| self.pod_live(p) && !pod_matches_template(p, d))
+    }
+
     fn deployment_ready(&self, d: &Deployment) -> bool {
         let ready = self
             .owned_pods(d)
@@ -255,6 +332,19 @@ impl State {
             }),
         })
     }
+}
+
+/// Whether `p` still matches `d`'s Pod template (rule 5): same labels and spec,
+/// ignoring the scheduler-set `node_name` and the status.
+// hypothesis: API-server defaulting never rewrites a created Pod's spec or labels;
+// if it did, every Pod would look outdated and rollouts would never settle.
+// Verify with an apply + get round trip against a real server.
+fn pod_matches_template(p: &Pod, d: &Deployment) -> bool {
+    let mut spec = p.spec.clone();
+    spec.node_name = None;
+    let mut want = d.spec.template.spec.clone();
+    want.node_name = None;
+    p.metadata.labels == d.spec.template.labels && spec == want
 }
 
 /// `pod` has the shape [`next_pod_name`] gives `deployment`'s Pods.
@@ -796,7 +886,7 @@ mod tests {
             vec![narrow, wide],
             vec![
                 tier(running("b-narrow-0", "b-narrow", "n1")),
-                tier(running("shared", "b-narrow", "n1")),
+                tier(running("shared", "a-wide", "n1")),
                 running("lone", "zzz", "n1"),
             ],
         );
@@ -859,6 +949,144 @@ mod tests {
             assert!(fleetr_api::types::is_dns_label(&n), "{n}");
         }
         assert_eq!(used.len(), 21);
+    }
+
+    // ---- rolling update ----
+
+    fn with_image(mut d: Deployment, image: &str) -> Deployment {
+        d.spec.template.spec.containers[0].image = image.into();
+        d
+    }
+
+    fn new_pods<'a>(s: &'a State, d: &Deployment) -> Vec<&'a Pod> {
+        s.pods
+            .iter()
+            .filter(|p| pod_matches_template(p, d))
+            .collect()
+    }
+
+    #[test]
+    fn template_change_rolls_out_one_surge_pod_at_a_time_and_converges() {
+        let d = with_image(deployment("web", 2), "oci:v2");
+        let mut s = state(
+            vec![d.clone()],
+            vec![running("web-0", "web", "n1"), running("web-1", "web", "n1")],
+        );
+        // Pass 1: exactly one replacement, nothing deleted (old Pods serve).
+        let a = reconcile_pods(&s);
+        assert_eq!((created(&a), deleted(&a)), (vec!["web-2"], vec![]));
+        apply(&mut s, &a);
+        // The replacement is bound but not ready: parked, no churn.
+        s.pods[2].spec.node_name = Some("n1".into());
+        s.pods[2].status = PodStatus {
+            phase: PodPhase::Running,
+            ready: false,
+        };
+        assert_eq!(reconcile_pods(&s), []);
+        // Once it is ready one old Pod goes and the second replacement starts.
+        s.pods[2].status.ready = true;
+        let a = reconcile_pods(&s);
+        assert_eq!((created(&a), deleted(&a)), (vec!["web-3"], vec!["web-1"]));
+        apply(&mut s, &a);
+        for p in s.pods.iter_mut().filter(|p| p.metadata.name == "web-3") {
+            p.spec.node_name = Some("n1".into());
+            p.status = PodStatus {
+                phase: PodPhase::Running,
+                ready: true,
+            };
+        }
+        // Second replacement ready: the last old Pod is deleted, nothing created.
+        let a = reconcile_pods(&s);
+        assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-0"]));
+        apply(&mut s, &a);
+        assert_eq!(new_pods(&s, &d).len(), 2);
+        assert_eq!(s.pods.len(), 2);
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    #[test]
+    fn unready_replacement_parks_the_rollout_without_churn() {
+        let d = with_image(deployment("web", 2), "oci:v2");
+        let mut fresh = pod("web-2", "web", Some("n1"), PodPhase::Running, false);
+        fresh.spec = {
+            let mut sp = d.spec.template.spec.clone();
+            sp.node_name = Some("n1".into());
+            sp
+        };
+        let s = state(
+            vec![d],
+            vec![
+                running("web-0", "web", "n1"),
+                running("web-1", "web", "n1"),
+                fresh,
+            ],
+        );
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    #[test]
+    fn scheduler_set_node_name_is_not_template_drift() {
+        let mut d = deployment("web", 2);
+        d.spec.template.spec.node_name = Some("elsewhere".into());
+        let s = state(
+            vec![d],
+            vec![running("web-0", "web", "n1"), running("web-1", "web", "n1")],
+        );
+        assert_eq!(reconcile_pods(&s), []);
+        assert!(!s.rolling_out(&s.deployments[0]));
+    }
+
+    #[test]
+    fn label_drift_is_outdated_too() {
+        let mut d = deployment("web", 1);
+        d.spec.template.labels.insert("tier".into(), "web".into());
+        let s = state(vec![d], vec![running("web-0", "web", "n1")]);
+        assert_eq!(created(&reconcile_pods(&s)), ["web-1"]);
+    }
+
+    #[test]
+    fn not_ready_outdated_pods_are_replaced_and_ready_ones_kept_below_replicas() {
+        let d = with_image(deployment("web", 2), "oci:v2");
+        let sick = pod("web-1", "web", Some("n1"), PodPhase::Running, false);
+        let s = state(vec![d], vec![running("web-0", "web", "n1"), sick]);
+        // The sick old Pod serves nothing and goes; the ready one stays.
+        let a = reconcile_pods(&s);
+        assert_eq!(
+            (created(&a), deleted(&a)),
+            (vec!["web-2", "web-3"], vec!["web-1"])
+        );
+    }
+
+    #[test]
+    fn scale_down_during_rollout_deletes_outdated_pods_first() {
+        let d = with_image(deployment("web", 1), "oci:v2");
+        let mut cur = running("web-2", "web", "n1");
+        cur.spec = d.spec.template.spec.clone();
+        cur.spec.node_name = Some("n1".into());
+        let s = state(
+            vec![d],
+            vec![
+                running("web-0", "web", "n1"),
+                running("web-1", "web", "n1"),
+                cur,
+            ],
+        );
+        // The current Pod is ready, so every outdated Pod is deleted, not web-2.
+        let a = reconcile_pods(&s);
+        assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1", "web-0"]));
+    }
+
+    #[test]
+    fn rollout_waits_for_depends_on_but_still_cleans_up() {
+        let d = needs(
+            with_image(deployment("web", 1), "oci:v2"),
+            Kind::Deployment,
+            "nope",
+        );
+        let dead = pod("web-1", "web", None, PodPhase::Failed, false);
+        let s = state(vec![d], vec![running("web-0", "web", "n1"), dead]);
+        let a = reconcile_pods(&s);
+        assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1"]));
     }
 
     // ---- randomized convergence ----
@@ -966,6 +1194,10 @@ mod tests {
             }
             if r.chance(10) {
                 d = needs(d, Kind::Deployment, "nope");
+            }
+            // Template drift: Pods built below keep the old image, so a rollout is due.
+            if r.chance(3) {
+                d.spec.template.spec.containers[0].image = "oci:v2".into();
             }
             s.deployments.push(d);
             for j in 0..r.below(5) {
@@ -1095,11 +1327,22 @@ mod tests {
                 let name = &d.metadata.name;
                 let owned = s.owned_pods(d);
                 assert!(owned.iter().all(|p| s.pod_live(p)), "seed {seed}: dead pod");
-                assert!(owned.len() <= d.spec.replicas as usize, "seed {seed}");
+                // A rollout parked for lack of a live Node may hold one surge Pod.
+                let surge = usize::from(s.rolling_out(d));
+                assert!(
+                    owned.len() <= d.spec.replicas as usize + surge,
+                    "seed {seed}"
+                );
                 if oracle_deps_ready(&s, d) {
-                    assert_eq!(owned.len(), d.spec.replicas as usize, "seed {seed}: {name}");
+                    if any_live || surge == 0 {
+                        assert_eq!(owned.len(), d.spec.replicas as usize, "seed {seed}: {name}");
+                    }
                     if any_live {
                         assert!(owned.iter().all(|p| p.status.ready), "seed {seed}: {name}");
+                        assert!(
+                            owned.iter().all(|p| pod_matches_template(p, d)),
+                            "seed {seed}: {name} rolled out"
+                        );
                     }
                 }
             }

@@ -8,7 +8,7 @@
 //! result against the input.
 
 use crate::reconcile::{reconcile, Action, State};
-use fleetr_api::types::{Deployment, DeploymentStatus, Node, Pod};
+use fleetr_api::types::{Deployment, DeploymentStatus, Node, Pod, PodPhase};
 use std::collections::BTreeMap;
 
 /// Objects a change would create or replace, matched by name within a kind.
@@ -98,6 +98,13 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
     }
 
     let mut out = Plan::default();
+    // Replacement Pods created during a rollout. Dry run assumes they start and
+    // turn Ready as soon as they are bound, so later rollout steps show up in
+    // the plan instead of parking after the first surge Pod.
+    // shortcut: with MAX_PASSES = 16 a rollout of more than about 6 replicas does
+    // not finish planning (converged = false); raise it or iterate until quiet
+    // when larger Deployments are planned.
+    let mut replacements: Vec<String> = Vec::new();
     for _ in 0..MAX_PASSES {
         let actions = reconcile(&s);
         let binds = fleetr_sched::schedule(&s.nodes, &s.pods);
@@ -118,7 +125,12 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
                         out.nodes_not_ready.push(node);
                     }
                     Action::DeletePod { name } => s.pods.retain(|p| p.metadata.name != name),
-                    Action::CreatePod(p) => s.pods.push(p),
+                    Action::CreatePod(p) => {
+                        if s.owner(&p).is_some_and(|d| s.rolling_out(d)) {
+                            replacements.push(p.metadata.name.clone());
+                        }
+                        s.pods.push(p)
+                    }
                     Action::UpdateDeploymentStatus {
                         name,
                         replicas,
@@ -140,6 +152,10 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
         for b in binds {
             if let Some(p) = s.pods.iter_mut().find(|p| p.metadata.name == b.pod) {
                 p.spec.node_name = Some(b.node);
+                if replacements.contains(&b.pod) {
+                    p.status.phase = PodPhase::Running;
+                    p.status.ready = true;
+                }
             }
         }
     }
@@ -391,6 +407,25 @@ mod tests {
             [("web-2", Some("n1")), ("web-3", Some("n1"))]
         );
         assert!(p.deleted.is_empty() && p.rescheduled.is_empty() && p.converged);
+    }
+
+    #[test]
+    fn template_change_plans_the_whole_rollout() {
+        let mut d = deployment("web", 2);
+        d.spec.template.spec.containers[0].image = "oci:v2".into();
+        let p = plan(
+            &cluster(),
+            &Proposed {
+                deployments: vec![d],
+                ..Default::default()
+            },
+        );
+        // Two replacements, both old Pods deleted; one surge Pod at a time
+        // means the replacements are bound before the old Pods go.
+        assert_eq!(p.created.len(), 2, "{p:?}");
+        assert!(p.created.iter().all(|(_, n)| n.is_some()), "{p:?}");
+        assert_eq!(p.deleted, ["web-0", "web-1"]);
+        assert!(p.converged);
     }
 
     #[test]
