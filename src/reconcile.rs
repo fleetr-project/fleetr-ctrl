@@ -40,7 +40,19 @@
 //!    - A Pod adopted by selector whose labels or spec differ from the template
 //!      (for example one a human gave a debug label) is outdated and gets replaced.
 //!    - Dead-Pod cleanup is never gated by rollout state.
-//! 6. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
+//! 6. Ownership and garbage collection. A Pod `reconcile` creates records its
+//!    owner (`metadata.owner`: Deployment name plus an incarnation, the
+//!    Deployment's `resource_version` at creation). A Pod with a recorded owner
+//!    belongs to that Deployment and to no other, whatever its labels. It is
+//!    deleted, regardless of phase or Node, when the Deployment no longer exists
+//!    (orphan) or when it is a previous same-name incarnation (stale: its
+//!    incarnation is older than [`State::created_revs`] for the Deployment). A
+//!    stale Pod never counts toward replicas, readiness or `dependsOn`. A Pod
+//!    with no recorded owner (legacy, or made by hand) is still matched to a
+//!    Deployment by selector and name while one exists, and never collected.
+//!    These deletes come after the Node marks and before every Deployment's
+//!    actions, ordered by Pod name.
+//! 7. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
 //!    number of live owned Pods and `readyReplicas` the live owned Pods that
 //!    are Ready (the same `pod_live` test as above, so a dead Pod awaiting
 //!    deletion does not count). An [`Action::UpdateDeploymentStatus`] is
@@ -48,7 +60,8 @@
 //!    produces no writes.
 
 use fleetr_api::types::{
-    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, Pod, PodPhase, Volume, VolumeClaim,
+    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase, Volume,
+    VolumeClaim,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +79,15 @@ pub struct State {
     pub now_ms: u64,
     /// A lease renewed at `t` is fresh while `now_ms < t + lease_ttl_ms`.
     pub lease_ttl_ms: u64,
+    /// Deployment name -> the store revision at which the current Deployment of that
+    /// name was created (not its latest `resource_version`, which every status write
+    /// bumps). A Pod whose recorded owner incarnation is older than this belongs to a
+    /// deleted previous Deployment of the same name. The caller fills it, for example
+    /// from the store's create revision. A Deployment missing here is never judged
+    /// stale.
+    // shortcut: fleetr-api has no uid or creation revision in ObjectMeta, so the
+    // caller supplies it; replace this map with a metadata field once one exists.
+    pub created_revs: BTreeMap<String, u64>,
 }
 
 /// A write the caller should perform against the API server.
@@ -88,8 +110,8 @@ pub enum Action {
 }
 
 /// Compute the actions for one reconcile pass. Output order is deterministic:
-/// Node marks (by name), then per Deployment (by name) deletes, then creates,
-/// then the status update.
+/// Node marks (by name), then garbage-collection deletes (by Pod name, rule 6),
+/// then per Deployment (by name) deletes, then creates, then the status update.
 pub fn reconcile(s: &State) -> Vec<Action> {
     let mut actions = Vec::new();
 
@@ -101,6 +123,14 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 node: n.metadata.name.clone(),
             });
         }
+    }
+
+    let mut garbage: Vec<&Pod> = s.pods.iter().filter(|p| s.is_garbage(p)).collect();
+    garbage.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    for p in garbage {
+        actions.push(Action::DeletePod {
+            name: p.metadata.name.clone(),
+        });
     }
 
     let mut deployments: Vec<&Deployment> = s.deployments.iter().collect();
@@ -208,6 +238,11 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 metadata: ObjectMeta {
                     name,
                     labels: d.spec.template.labels.clone(),
+                    owner: Some(OwnerRef {
+                        kind: Kind::Deployment,
+                        name: d.metadata.name.clone(),
+                        incarnation: d.metadata.resource_version,
+                    }),
                     ..Default::default()
                 },
                 spec,
@@ -248,16 +283,19 @@ impl State {
                 .is_none_or(|n| self.node_live(n))
     }
 
-    /// The Deployment that owns `p`: among Deployments whose selector matches,
-    /// the one whose generated-name prefix (`<deployment>-<i>`) the Pod carries,
-    /// else the first by name. A Pod a Deployment created thus always stays
-    /// its own, so overlapping selectors cannot make two Deployments fight.
-    // shortcut: ownership is by selector and name, not an owner reference, so
-    // Pods of a deleted Deployment are orphaned and never collected, and two
-    // overlapping Deployments whose names share the first 61+ chars (prefix
-    // truncated in next_pod_name) can still fight; add an owner field to
-    // ObjectMeta (fleetr-api) when Deployment deletion must cascade.
+    /// The Deployment that owns `p`. A recorded owner reference decides: the
+    /// Deployment of that name, or none when it is gone or `p` is a previous
+    /// incarnation (see [`State::is_garbage`]), or when the owner is not a Deployment.
+    /// Without a recorded owner (legacy or hand-made Pods), among Deployments whose
+    /// selector matches, the one whose generated-name prefix (`<deployment>-<i>`)
+    /// the Pod carries, else the first by name.
+    // shortcut: legacy inference (no owner reference) can still let two overlapping
+    // Deployments whose names share the first 61+ chars (prefix truncated in
+    // next_pod_name) fight over a legacy Pod; Pods created now carry an owner.
     pub(crate) fn owner(&self, p: &Pod) -> Option<&Deployment> {
+        if let Some(o) = &p.metadata.owner {
+            return self.live_owner(o);
+        }
         self.deployments
             .iter()
             .filter(|d| {
@@ -273,6 +311,28 @@ impl State {
                     &d.metadata.name,
                 )
             })
+    }
+
+    /// The Deployment `o` refers to, if it exists and `o` is of its current incarnation.
+    fn live_owner(&self, o: &OwnerRef) -> Option<&Deployment> {
+        if o.kind != Kind::Deployment {
+            return None;
+        }
+        let d = self
+            .deployments
+            .iter()
+            .find(|d| d.metadata.name == o.name)?;
+        let created = self.created_revs.get(&o.name).copied().unwrap_or(0);
+        (o.incarnation >= created).then_some(d)
+    }
+
+    /// `p` records a Deployment owner that is gone (orphan) or that is a previous
+    /// incarnation of the Deployment's name (stale): the Pod is to be deleted.
+    fn is_garbage(&self, p: &Pod) -> bool {
+        p.metadata
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.kind == Kind::Deployment && self.live_owner(o).is_none())
     }
 
     fn owned_pods(&self, d: &Deployment) -> Vec<&Pod> {
@@ -473,6 +533,7 @@ mod tests {
             leases: BTreeMap::new(),
             now_ms: 100,
             lease_ttl_ms: TTL,
+            created_revs: BTreeMap::new(),
         }
         .with_lease("n1", 100)
     }
@@ -1182,6 +1243,162 @@ mod tests {
         assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1"]));
     }
 
+    // ---- ownership and garbage collection (rule 6) ----
+
+    fn owner_ref(name: &str, incarnation: u64) -> OwnerRef {
+        OwnerRef {
+            kind: Kind::Deployment,
+            name: name.into(),
+            incarnation,
+        }
+    }
+
+    fn owned_by(mut p: Pod, name: &str, incarnation: u64) -> Pod {
+        p.metadata.owner = Some(owner_ref(name, incarnation));
+        p
+    }
+
+    #[test]
+    fn created_pods_record_their_owner_and_incarnation() {
+        let mut d = deployment("web", 2);
+        d.metadata.resource_version = 42;
+        let a = reconcile_pods(&state(vec![d], vec![]));
+        let pods: Vec<&Pod> = a
+            .iter()
+            .filter_map(|a| match a {
+                Action::CreatePod(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pods.len(), 2);
+        for p in pods {
+            assert_eq!(p.metadata.owner, Some(owner_ref("web", 42)));
+        }
+    }
+
+    #[test]
+    fn pod_of_a_deleted_deployment_is_collected_even_if_running_and_ready() {
+        let orphan = owned_by(running("old-0", "old", "n1"), "old", 5);
+        let mut pending = pod("old-1", "old", None, PodPhase::Pending, false);
+        pending.metadata.owner = Some(owner_ref("old", 5));
+        let done = owned_by(
+            pod("old-2", "old", Some("ghost"), PodPhase::Succeeded, false),
+            "old",
+            5,
+        );
+        let s = state(
+            vec![deployment("web", 1)],
+            vec![orphan, pending, done, running("web-0", "web", "n1")],
+        );
+        let a = reconcile_pods(&s);
+        assert_eq!(deleted(&a), ["old-0", "old-1", "old-2"]);
+        assert_eq!(created(&a), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn recreated_deployment_does_not_adopt_the_previous_incarnations_pods() {
+        // `web` was recreated at revision 20 (and updated since, now at 25). Its old
+        // Pods, created when it was at revision 7, match its selector and name.
+        let mut d = deployment("web", 2);
+        d.metadata.resource_version = 25;
+        let old0 = owned_by(running("web-0", "web", "n1"), "web", 7);
+        let old1 = owned_by(running("web-1", "web", "n1"), "web", 7);
+        let mut s = state(vec![d], vec![old0, old1]);
+        s.created_revs.insert("web".into(), 20);
+
+        let a = reconcile_pods(&s);
+        assert_eq!(deleted(&a), ["web-0", "web-1"]);
+        // The old Pods do not count: two fresh Pods are created (their names avoid the
+        // old Pods' names, which are only being deleted).
+        assert_eq!(created(&a), ["web-2", "web-3"]);
+        let status = reconcile(&s)
+            .into_iter()
+            .find(|x| matches!(x, Action::UpdateDeploymentStatus { .. }));
+        assert_eq!(status, None, "stale Pods are not counted: 0 == 0 observed");
+
+        apply(&mut s, &a);
+        assert_eq!(s.pods.len(), 2);
+        assert!(s
+            .pods
+            .iter()
+            .all(|p| p.metadata.owner == Some(owner_ref("web", 25))));
+        // Same revision, no more garbage: the new Pods are current (25 >= 20).
+        assert_eq!(deleted(&reconcile_pods(&s)), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn stale_pods_never_satisfy_depends_on() {
+        let mut db = deployment("db", 1);
+        db.metadata.resource_version = 30;
+        let web = needs(deployment("web", 1), Kind::Deployment, "db");
+        let mut s = state(
+            vec![db, web],
+            vec![owned_by(running("db-0", "db", "n1"), "db", 3)],
+        );
+        s.created_revs.insert("db".into(), 20);
+        let a = reconcile_pods(&s);
+        // db is not ready (its only Pod is a previous incarnation's), so web waits.
+        assert_eq!(created(&a), ["db-1"]);
+        assert_eq!(deleted(&a), ["db-0"]);
+    }
+
+    #[test]
+    fn deployment_updates_do_not_make_its_pods_stale() {
+        // Created at revision 20, bumped to 90 by status/spec writes: Pods stamped
+        // with 20 stay current, so a controller's own status writes never trigger GC.
+        let mut d = deployment("web", 1);
+        d.metadata.resource_version = 90;
+        let mut s = state(
+            vec![d],
+            vec![owned_by(running("web-0", "web", "n1"), "web", 20)],
+        );
+        s.created_revs.insert("web".into(), 20);
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    #[test]
+    fn recorded_owner_beats_selector_and_a_legacy_pod_is_still_adopted() {
+        // `a-wide` selects everything, but the Pod records `b`: it is b's.
+        let mut wide = deployment("a-wide", 1);
+        wide.spec.selector = labels(&[("tier", "web")]);
+        let mut b = deployment("b", 1);
+        b.spec.template.labels.insert("tier".into(), "web".into());
+        let mut p = owned_by(running("b-0", "b", "n1"), "b", 0);
+        p.metadata.labels.insert("tier".into(), "web".into());
+        let legacy = running("a-wide-0", "a-wide", "n1");
+        let mut legacy = legacy;
+        legacy.metadata.labels.insert("tier".into(), "web".into());
+        let s = state(vec![wide, b], vec![p, legacy]);
+        assert_eq!(s.owner(&s.pods[0]).unwrap().metadata.name, "b");
+        // No owner reference: still adopted by selector/name, and never collected.
+        assert_eq!(s.owner(&s.pods[1]).unwrap().metadata.name, "a-wide");
+        assert!(deleted(&reconcile_pods(&s))
+            .iter()
+            .all(|n| *n != "a-wide-0"));
+    }
+
+    #[test]
+    fn legacy_pod_of_a_missing_deployment_is_not_collected() {
+        let s = state(vec![], vec![running("x-0", "x", "n1")]);
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    #[test]
+    fn garbage_deletes_come_after_node_marks_and_before_deployments_by_name() {
+        let mut s = state(
+            vec![deployment("web", 1)],
+            vec![
+                owned_by(running("z-0", "z", "n1"), "z", 1),
+                owned_by(running("a-0", "a", "n1"), "a", 1),
+                pod("web-9", "web", None, PodPhase::Failed, false),
+            ],
+        );
+        s.nodes.push(node("n2", true)); // no lease: marked NotReady
+        let a = reconcile_pods(&s);
+        assert!(matches!(&a[0], Action::MarkNodeNotReady { node } if node == "n2"));
+        assert_eq!(deleted(&a), ["a-0", "z-0", "web-9"]);
+    }
+
     // ---- randomized convergence ----
 
     struct Rng(u64);
@@ -1318,6 +1535,25 @@ mod tests {
                 );
                 p.metadata.labels.insert("tier".into(), "web".into());
                 p.spec.node_name = node;
+                // Some Pods record their owner, as created Pods do; the rest stay legacy.
+                if r.chance(2) {
+                    p.metadata.owner = Some(owner_ref(name, 60));
+                }
+                s.pods.push(p);
+            }
+            // Garbage: a Pod of a Deployment that does not exist, and (when this
+            // Deployment was recreated at revision 50) a Pod of its previous incarnation.
+            if r.chance(3) {
+                let mut p = pod(&format!("{name}-90"), name, None, PodPhase::Running, true);
+                p.metadata.owner = Some(owner_ref(&format!("gone{i}"), 1));
+                s.pods.push(p);
+            }
+            if r.chance(3) {
+                s.created_revs.insert(name.clone(), 50);
+                // A Deployment's revision is never older than its creation.
+                s.deployments.last_mut().unwrap().metadata.resource_version = 60;
+                let mut p = pod(&format!("{name}-91"), name, None, PodPhase::Pending, false);
+                p.metadata.owner = Some(owner_ref(name, 10));
                 s.pods.push(p);
             }
         }
@@ -1397,6 +1633,16 @@ mod tests {
                 }
             }
             assert!(converged, "seed {seed} did not converge");
+            // No Pod outlives its recorded owner or a newer incarnation of it.
+            for p in &s.pods {
+                if p.metadata.owner.is_some() {
+                    assert!(
+                        s.owner(p).is_some(),
+                        "seed {seed}: {} outlived its owner",
+                        p.metadata.name
+                    );
+                }
+            }
             for d in &s.deployments {
                 let owned = s.owned_pods(d);
                 assert_eq!(
