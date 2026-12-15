@@ -280,6 +280,7 @@ mod tests {
             status: PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                ..Default::default()
             },
         }
     }

@@ -91,6 +91,11 @@ pub struct State {
 }
 
 /// A write the caller should perform against the API server.
+// `CreatePod` carries a whole `Pod`, which grew past clippy's size threshold
+// when `PodStatus` gained `container_statuses`. Actions are transient values
+// consumed by the caller after each reconcile pass, so boxing the Pod would
+// churn every caller for no measured benefit.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Set `status.ready = false` on this Node.
@@ -503,7 +508,11 @@ mod tests {
                 ..Default::default()
             },
             spec: p.spec,
-            status: PodStatus { phase, ready },
+            status: PodStatus {
+                phase,
+                ready,
+                ..Default::default()
+            },
         }
     }
 
@@ -1050,6 +1059,7 @@ mod tests {
         s.pods[2].status = PodStatus {
             phase: PodPhase::Running,
             ready: false,
+            ..Default::default()
         };
         assert_eq!(reconcile_pods(&s), []);
         // Once it is ready one old Pod goes and the second replacement starts.
@@ -1062,6 +1072,7 @@ mod tests {
             p.status = PodStatus {
                 phase: PodPhase::Running,
                 ready: true,
+                ..Default::default()
             };
         }
         // Second replacement ready: the last old Pod is deleted, nothing created.
