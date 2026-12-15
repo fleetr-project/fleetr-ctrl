@@ -171,7 +171,10 @@ pub fn reconcile(s: &State) -> Vec<Action> {
             // template key is needed: not-ready outdated Pods are gone above, and
             // Ready outdated Pods outnumber `deletable` only while no current Pod
             // is Ready, so among equally-ready Pods here none is current.
-            if rest.len() > want + 1 {
+            // The surge slot exists only while outdated Pods remain in `rest`, so
+            // the last pass of a rollout leaves nothing for a later one.
+            let cap = want + usize::from(rest.iter().any(|p| !pod_matches_template(p, d)));
+            if rest.len() > cap {
                 rest.sort_by_key(|p| {
                     (
                         p.spec.node_name.is_some(),
@@ -179,15 +182,14 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                         Reverse(p.metadata.name.as_str()),
                     )
                 });
-                let extra = rest.len() - (want + 1);
+                let extra = rest.len() - cap;
                 doomed.extend(rest.drain(..extra));
             }
             let current_left = rest.iter().filter(|p| pod_matches_template(p, d)).count();
             if s.dependencies_ready(&d.metadata) {
                 // Fill up to `want` current Pods without exceeding the surge cap,
                 // so applying the actions leaves nothing more to do.
-                create =
-                    (want.saturating_sub(current_left)).min((want + 1).saturating_sub(rest.len()));
+                create = (want.saturating_sub(current_left)).min(cap.saturating_sub(rest.len()));
             }
         }
         for p in doomed {
@@ -1133,6 +1135,38 @@ mod tests {
         let a = reconcile_pods(&s);
         // 4 live > replicas + 1: two not-ready current Pods go, the Ready old Pod stays.
         assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-3", "web-2"]));
+    }
+
+    #[test]
+    fn last_rollout_pass_is_a_fixpoint() {
+        let d0 = with_image(deployment("web", 0), "oci:v2");
+        let d1 = with_image(deployment("web", 1), "oci:v2");
+        let cur = |d: &Deployment, name: &str, ready: bool| {
+            let mut p = pod(name, "web", Some("n1"), PodPhase::Running, ready);
+            p.spec = d.spec.template.spec.clone();
+            p.spec.node_name = Some("n1".into());
+            p
+        };
+        let worlds = [
+            (
+                d0.clone(),
+                vec![running("web-0", "web", "n1"), cur(&d0, "web-1", false)],
+            ),
+            (
+                d1.clone(),
+                vec![
+                    running("web-0", "web", "n1"),
+                    cur(&d1, "web-1", true),
+                    cur(&d1, "web-2", false),
+                ],
+            ),
+        ];
+        for (d, pods) in worlds {
+            let mut s = state(vec![d], pods);
+            let a = reconcile_pods(&s);
+            apply(&mut s, &a);
+            assert_eq!(reconcile_pods(&s), [], "after {a:?}");
+        }
     }
 
     #[test]
