@@ -312,11 +312,41 @@ mod tests {
             leases: [("n1".into(), 100), ("n2".into(), 100)].into(),
             now_ms: 100,
             lease_ttl_ms: TTL,
+            created_revs: BTreeMap::new(),
         }
     }
 
     fn names(v: &[(String, Option<String>)]) -> Vec<(&str, Option<&str>)> {
         v.iter().map(|(p, n)| (p.as_str(), n.as_deref())).collect()
+    }
+
+    #[test]
+    fn plan_shows_garbage_collection_of_orphaned_and_stale_pods() {
+        use fleetr_api::types::{Kind, OwnerRef};
+        let owned = |mut p: Pod, name: &str, incarnation: u64| {
+            p.metadata.owner = Some(OwnerRef {
+                kind: Kind::Deployment,
+                name: name.into(),
+                incarnation,
+            });
+            p
+        };
+        let mut s = cluster();
+        // web was recreated at revision 20; web-0 and web-1 are its old incarnation's.
+        s.created_revs.insert("web".into(), 20);
+        s.deployments[0].metadata.resource_version = 25;
+        s.pods = vec![
+            owned(running("web-0", "web", "n1"), "web", 7),
+            owned(running("web-1", "web", "n2"), "web", 7),
+            owned(running("gone-0", "gone", "n1"), "gone", 3),
+        ];
+        let p = plan(&s, &Proposed::default());
+        assert!(p.converged, "{p:?}");
+        assert_eq!(p.deleted, ["gone-0", "web-0", "web-1"]);
+        assert_eq!(names(&p.created).len(), 2, "{p:?}");
+        // Applying the same plan again finds nothing left to collect.
+        let after = plan(&s, &Proposed::default());
+        assert_eq!(after, p, "dry run does not touch its input");
     }
 
     #[test]
