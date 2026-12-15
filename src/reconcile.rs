@@ -34,7 +34,11 @@
 //!      surge of one), and only when `dependsOn` is satisfied (the scale-up gate). A replacement that never
 //!      becomes Ready therefore parks the rollout: no more creates, no deletes
 //!      of Ready outdated Pods, no churn.
-//!    - A scale-down during a rollout deletes outdated Pods first.
+//!    - A scale-down during a rollout deletes outdated Pods first (through the
+//!      two rules above) and, beyond the surge, not-ready Pods before Ready ones,
+//!      so it never takes the last Ready Pod.
+//!    - A Pod adopted by selector whose labels or spec differ from the template
+//!      (for example one a human gave a debug label) is outdated and gets replaced.
 //!    - Dead-Pod cleanup is never gated by rollout state.
 //! 6. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
 //!    number of live owned Pods and `readyReplicas` the live owned Pods that
@@ -162,12 +166,14 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 .copied()
                 .filter(|p| !doomed.iter().any(|q| std::ptr::eq(*q, *p)))
                 .collect();
-            // Surplus beyond the one-Pod surge (a scale-down mid-rollout):
-            // outdated Pods go before current ones.
+            // Surplus beyond the one-Pod surge (a scale-down mid-rollout): the
+            // plain scale-down order, so a Ready Pod is the last to go. No
+            // template key is needed: not-ready outdated Pods are gone above, and
+            // Ready outdated Pods outnumber `deletable` only while no current Pod
+            // is Ready, so among equally-ready Pods here none is current.
             if rest.len() > want + 1 {
                 rest.sort_by_key(|p| {
                     (
-                        pod_matches_template(p, d),
                         p.spec.node_name.is_some(),
                         p.status.ready,
                         Reverse(p.metadata.name.as_str()),
@@ -1074,6 +1080,59 @@ mod tests {
         // The current Pod is ready, so every outdated Pod is deleted, not web-2.
         let a = reconcile_pods(&s);
         assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1", "web-0"]));
+    }
+
+    #[test]
+    fn scale_down_mid_rollout_never_deletes_the_last_ready_pods() {
+        // Rollout of 3 mid-way, current Pods not Ready yet, user scales to 1.
+        let d = with_image(deployment("web", 1), "oci:v2");
+        let cur = |name: &str| {
+            let mut p = pod(name, "web", Some("n1"), PodPhase::Running, false);
+            p.spec = d.spec.template.spec.clone();
+            p.spec.node_name = Some("n1".into());
+            p
+        };
+        let s = state(
+            vec![d.clone()],
+            vec![
+                running("web-0", "web", "n1"),
+                running("web-1", "web", "n1"),
+                cur("web-2"),
+                cur("web-3"),
+            ],
+        );
+        let a = reconcile_pods(&s);
+        let mut after = s.clone();
+        apply(&mut after, &a);
+        assert!(
+            after.pods.iter().any(|p| p.status.ready),
+            "a Ready Pod must survive: {a:?}"
+        );
+        // Exactly one Ready old Pod is surplus; the surge slot holds one current Pod.
+        assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1", "web-3"]));
+    }
+
+    #[test]
+    fn surplus_beyond_the_surge_deletes_not_ready_pods_first() {
+        let d = with_image(deployment("web", 1), "oci:v2");
+        let cur = |name: &str| {
+            let mut p = pod(name, "web", Some("n1"), PodPhase::Running, false);
+            p.spec = d.spec.template.spec.clone();
+            p.spec.node_name = Some("n1".into());
+            p
+        };
+        let s = state(
+            vec![d.clone()],
+            vec![
+                running("web-0", "web", "n1"),
+                cur("web-1"),
+                cur("web-2"),
+                cur("web-3"),
+            ],
+        );
+        let a = reconcile_pods(&s);
+        // 4 live > replicas + 1: two not-ready current Pods go, the Ready old Pod stays.
+        assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-3", "web-2"]));
     }
 
     #[test]
