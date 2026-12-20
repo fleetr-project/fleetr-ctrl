@@ -181,7 +181,10 @@ mod tests {
                 ..Default::default()
             },
             spec: NodeSpec::default(),
-            status: NodeStatus { ready: true },
+            status: NodeStatus {
+                ready: true,
+                log_address: None,
+            },
         }
     }
 
