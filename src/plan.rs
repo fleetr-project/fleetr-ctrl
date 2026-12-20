@@ -298,7 +298,10 @@ mod tests {
                 },
                 unschedulable: false,
             },
-            status: NodeStatus { ready: true },
+            status: NodeStatus {
+                ready: true,
+                log_address: None,
+            },
         }
     }
 
