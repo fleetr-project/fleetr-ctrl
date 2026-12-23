@@ -530,6 +530,7 @@ mod tests {
             status: NodeStatus {
                 ready,
                 log_address: None,
+                pod_cidr: None,
             },
         }
     }
