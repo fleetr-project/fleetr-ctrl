@@ -30,7 +30,7 @@ pub struct DependencyProblem {
 }
 
 /// Unknown references, cycles, self-dependencies and duplicate identities among
-/// the Deployments, Pods, Nodes, Services, Volumes and VolumeClaims of `s`, in a
+/// the Deployments, Pods, Nodes, Services, Ingresses, Volumes and VolumeClaims of `s`, in a
 /// deterministic order (self-dependencies, then fleetr-api's report order).
 ///
 /// It judges the snapshot it is given: a target absent from `s` is reported
@@ -46,6 +46,7 @@ pub fn dependency_problems(s: &State) -> Vec<DependencyProblem> {
     objects.extend(s.pods.iter().map(|o| (Kind::Pod, &o.metadata)));
     objects.extend(s.nodes.iter().map(|o| (Kind::Node, &o.metadata)));
     objects.extend(s.services.iter().map(|o| (Kind::Service, &o.metadata)));
+    objects.extend(s.ingresses.iter().map(|o| (Kind::Ingress, &o.metadata)));
     objects.extend(s.volumes.iter().map(|o| (Kind::Volume, &o.metadata)));
     objects.extend(
         s.volume_claims
@@ -124,6 +125,7 @@ fn kind_of(s: &str) -> Option<Kind> {
         Kind::Pod,
         Kind::Deployment,
         Kind::Service,
+        Kind::Ingress,
         Kind::Lease,
         Kind::Volume,
         Kind::VolumeClaim,
