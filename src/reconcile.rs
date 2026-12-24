@@ -17,8 +17,9 @@
 //!    by name, highest first.
 //! 4. Missing Pods are created only when every `dependsOn` target is Ready
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
-//!    Node: live; Volume: replica chain set and fully live; VolumeClaim: bound to
-//!    a Ready Volume). Scale-down and cleanup are never gated.
+//!    Node: live; Service: cluster IP allocated and at least one endpoint Pod
+//!    live and ready; Volume: replica chain set and fully live; VolumeClaim:
+//!    bound to a Ready Volume). Scale-down and cleanup are never gated.
 //!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
 //!    (use `nodeSelector` to constrain placement).
 //! 5. Rolling update. A live owned Pod is *outdated* when its labels differ from
@@ -60,7 +61,7 @@
 //!    produces no writes.
 
 use fleetr_api::types::{
-    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase, Volume,
+    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase, Service, Volume,
     VolumeClaim,
 };
 use std::cmp::Reverse;
@@ -74,6 +75,7 @@ pub struct State {
     pub nodes: Vec<Node>,
     pub volumes: Vec<Volume>,
     pub volume_claims: Vec<VolumeClaim>,
+    pub services: Vec<Service>,
     /// Last lease renewal time per Node name, on the caller's clock (ms).
     pub leases: BTreeMap<String, u64>,
     pub now_ms: u64,
@@ -380,6 +382,26 @@ impl State {
         })
     }
 
+    /// A Service is Ready when the controller has allocated its cluster IP
+    /// and at least one endpoint in its status is a live, ready Pod with
+    /// that endpoint's IP. The status is controller-written and may lag the
+    /// snapshot, so the endpoint is re-checked against the Pods here rather
+    /// than trusted: a deleted or unready endpoint Pod does not count.
+    fn service_ready(&self, name: &str) -> bool {
+        self.services.iter().any(|svc| {
+            svc.metadata.name == name
+                && svc.status.cluster_ip.is_some()
+                && svc.status.endpoints.iter().any(|ep| {
+                    self.pods.iter().any(|p| {
+                        p.metadata.name == ep.pod
+                            && self.pod_live(p)
+                            && p.status.ready
+                            && p.status.pod_ip.as_deref() == Some(ep.ip.as_str())
+                    })
+                })
+        })
+    }
+
     /// Every `dependsOn` target exists and is Ready. Unknown targets block.
     fn dependencies_ready(&self, m: &ObjectMeta) -> bool {
         m.depends_on.iter().all(|dep| match dep.kind {
@@ -395,6 +417,7 @@ impl State {
             // fleetr-api validation rejects `dependsOn` targets of kind Lease (a Lease has no
             // readiness), so this is unreachable for stored objects; block defensively.
             Kind::Lease => false,
+            Kind::Service => self.service_ready(&dep.name),
             Kind::Volume => self.volume_ready(&dep.name),
             Kind::VolumeClaim => self.volume_claims.iter().any(|c| {
                 c.metadata.name == dep.name
@@ -449,8 +472,9 @@ fn next_pod_name(deployment: &str, used: &mut BTreeSet<String>) -> String {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        AccessMode, Condition, Container, DependsOn, DeploymentSpec, NodeSpec, NodeStatus, PodSpec,
-        PodStatus, PodTemplate, VolumeClaimSpec, VolumeSpec,
+        AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, NodeSpec,
+        NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ServicePort, ServiceSpec,
+        ServiceStatus, VolumeClaimSpec, VolumeSpec,
     };
 
     const TTL: u64 = 10;
@@ -543,6 +567,7 @@ mod tests {
             nodes: vec![node("n1", true)],
             volumes: vec![],
             volume_claims: vec![],
+            services: vec![],
             leases: BTreeMap::new(),
             now_ms: 100,
             lease_ttl_ms: TTL,
@@ -920,6 +945,99 @@ mod tests {
         assert!(
             !starts(claim("other", Some("data")), vec![ready()]),
             "wrong name"
+        );
+    }
+
+    fn service(name: &str, cluster_ip: Option<&str>, endpoints: Vec<Endpoint>) -> Service {
+        Service {
+            metadata: ObjectMeta {
+                name: name.into(),
+                ..Default::default()
+            },
+            spec: ServiceSpec {
+                selector: labels(&[("app", name)]),
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 80,
+                    target_port: 8080,
+                    protocol: Protocol::Tcp,
+                }],
+            },
+            status: ServiceStatus {
+                cluster_ip: cluster_ip.map(Into::into),
+                endpoints,
+            },
+        }
+    }
+
+    #[test]
+    fn depends_on_service_needs_cluster_ip_and_a_live_ready_endpoint() {
+        let endpoint = |pod: &str, ip: &str| Endpoint {
+            pod: pod.into(),
+            ip: ip.into(),
+            node: Some("n1".into()),
+        };
+        let starts = |svc: Service, pods: Vec<Pod>| {
+            let mut s = volume_state(Kind::Service, "db");
+            s.services.push(svc);
+            s.pods = pods;
+            !created(&reconcile(&s)).is_empty()
+        };
+        let mut db = running("db-0", "db", "n1");
+        db.status.pod_ip = Some("10.244.1.5".into());
+        assert!(starts(
+            service(
+                "db",
+                Some("10.96.0.1"),
+                vec![endpoint("db-0", "10.244.1.5")]
+            ),
+            vec![db.clone()]
+        ));
+        assert!(
+            !starts(
+                service("db", None, vec![endpoint("db-0", "10.244.1.5")]),
+                vec![db.clone()]
+            ),
+            "no cluster IP yet"
+        );
+        assert!(
+            !starts(service("db", Some("10.96.0.1"), vec![]), vec![db.clone()]),
+            "no endpoints"
+        );
+        assert!(
+            !starts(
+                service(
+                    "db",
+                    Some("10.96.0.1"),
+                    vec![endpoint("db-0", "10.244.1.5")]
+                ),
+                vec![]
+            ),
+            "endpoint Pod deleted since the status was written"
+        );
+        let mut unready = db.clone();
+        unready.status.ready = false;
+        assert!(
+            !starts(
+                service(
+                    "db",
+                    Some("10.96.0.1"),
+                    vec![endpoint("db-0", "10.244.1.5")]
+                ),
+                vec![unready]
+            ),
+            "endpoint Pod not ready"
+        );
+        assert!(
+            !starts(
+                service(
+                    "db",
+                    Some("10.96.0.1"),
+                    vec![endpoint("db-0", "10.244.1.9")]
+                ),
+                vec![db]
+            ),
+            "endpoint IP no longer the Pod's"
         );
     }
 
@@ -1762,7 +1880,7 @@ mod tests {
                         .count() as i64
                         >= x.spec.replicas
             }),
-            Kind::Pod | Kind::Lease | Kind::Volume | Kind::VolumeClaim => {
+            Kind::Pod | Kind::Lease | Kind::Service | Kind::Volume | Kind::VolumeClaim => {
                 unreachable!("not generated")
             }
         })

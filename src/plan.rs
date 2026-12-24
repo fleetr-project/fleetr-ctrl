@@ -314,6 +314,7 @@ mod tests {
             nodes: vec![node("n1", 1000), node("n2", 500)],
             volumes: vec![],
             volume_claims: vec![],
+            services: vec![],
             leases: [("n1".into(), 100), ("n2".into(), 100)].into(),
             now_ms: 100,
             lease_ttl_ms: TTL,
