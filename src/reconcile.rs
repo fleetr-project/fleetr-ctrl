@@ -18,7 +18,8 @@
 //! 4. Missing Pods are created only when every `dependsOn` target is Ready
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
 //!    Node: live; Service: cluster IP allocated and at least one endpoint Pod
-//!    live and ready; Volume: replica chain set and fully live; VolumeClaim:
+//!    live and ready; Ingress: every rule's backend Service Ready on the
+//!    named port; Volume: replica chain set and fully live; VolumeClaim:
 //!    bound to a Ready Volume). Scale-down and cleanup are never gated.
 //!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
 //!    (use `nodeSelector` to constrain placement).
@@ -61,8 +62,8 @@
 //!    produces no writes.
 
 use fleetr_api::types::{
-    Deployment, DeploymentStatus, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase, Service, Volume,
-    VolumeClaim,
+    Deployment, DeploymentStatus, Ingress, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase,
+    Service, Volume, VolumeClaim,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +77,7 @@ pub struct State {
     pub volumes: Vec<Volume>,
     pub volume_claims: Vec<VolumeClaim>,
     pub services: Vec<Service>,
+    pub ingresses: Vec<Ingress>,
     /// Last lease renewal time per Node name, on the caller's clock (ms).
     pub leases: BTreeMap<String, u64>,
     pub now_ms: u64,
@@ -402,6 +404,24 @@ impl State {
         })
     }
 
+    /// An Ingress is Ready when it exists and every rule's backend is a
+    /// Ready Service (see `service_ready`) that actually serves the rule's
+    /// backend port: a rule pointing at a missing Service or a port the
+    /// Service does not declare can only answer 503, so it is not Ready.
+    fn ingress_ready(&self, name: &str) -> bool {
+        self.ingresses.iter().any(|ing| {
+            ing.metadata.name == name
+                && !ing.spec.rules.is_empty()
+                && ing.spec.rules.iter().all(|rule| {
+                    self.service_ready(&rule.backend_service)
+                        && self.services.iter().any(|svc| {
+                            svc.metadata.name == rule.backend_service
+                                && svc.spec.ports.iter().any(|p| p.port == rule.backend_port)
+                        })
+                })
+        })
+    }
+
     /// Every `dependsOn` target exists and is Ready. Unknown targets block.
     fn dependencies_ready(&self, m: &ObjectMeta) -> bool {
         m.depends_on.iter().all(|dep| match dep.kind {
@@ -418,6 +438,7 @@ impl State {
             // readiness), so this is unreachable for stored objects; block defensively.
             Kind::Lease => false,
             Kind::Service => self.service_ready(&dep.name),
+            Kind::Ingress => self.ingress_ready(&dep.name),
             Kind::Volume => self.volume_ready(&dep.name),
             Kind::VolumeClaim => self.volume_claims.iter().any(|c| {
                 c.metadata.name == dep.name
@@ -472,9 +493,9 @@ fn next_pod_name(deployment: &str, used: &mut BTreeSet<String>) -> String {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, NodeSpec,
-        NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ServicePort, ServiceSpec,
-        ServiceStatus, VolumeClaimSpec, VolumeSpec,
+        AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, IngressRule,
+        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ServicePort,
+        ServiceSpec, ServiceStatus, VolumeClaimSpec, VolumeSpec,
     };
 
     const TTL: u64 = 10;
@@ -568,6 +589,7 @@ mod tests {
             volumes: vec![],
             volume_claims: vec![],
             services: vec![],
+            ingresses: vec![],
             leases: BTreeMap::new(),
             now_ms: 100,
             lease_ttl_ms: TTL,
@@ -1039,6 +1061,56 @@ mod tests {
             ),
             "endpoint IP no longer the Pod's"
         );
+    }
+
+    #[test]
+    fn depends_on_ingress_needs_every_backend_service_ready_on_its_port() {
+        let endpoint = Endpoint {
+            pod: "db-0".into(),
+            ip: "10.244.1.5".into(),
+            node: Some("n1".into()),
+        };
+        let mut db = running("db-0", "db", "n1");
+        db.status.pod_ip = Some("10.244.1.5".into());
+        let ingress = |backend: &str, port: u16| Ingress {
+            metadata: ObjectMeta {
+                name: "shop".into(),
+                ..Default::default()
+            },
+            spec: IngressSpec {
+                rules: vec![IngressRule {
+                    host: "shop.example.com".into(),
+                    path: "/".into(),
+                    backend_service: backend.into(),
+                    backend_port: port,
+                }],
+            },
+        };
+        let starts = |ing: Ingress, svc: Option<Service>| {
+            let mut s = volume_state(Kind::Ingress, "shop");
+            s.ingresses.push(ing);
+            s.services = svc.into_iter().collect();
+            s.pods = vec![db.clone()];
+            !created(&reconcile(&s)).is_empty()
+        };
+        let ready_svc = || service("db", Some("10.96.0.1"), vec![endpoint.clone()]);
+        assert!(starts(ingress("db", 80), Some(ready_svc())));
+        assert!(
+            !starts(ingress("db", 8080), Some(ready_svc())),
+            "backend port the Service does not declare"
+        );
+        assert!(
+            !starts(ingress("gone", 80), Some(ready_svc())),
+            "backend Service absent"
+        );
+        assert!(
+            !starts(
+                ingress("db", 80),
+                Some(service("db", Some("10.96.0.1"), vec![]))
+            ),
+            "backend Service has no ready endpoint"
+        );
+        assert!(!starts(ingress("db", 80), None), "no Service at all");
     }
 
     #[test]
@@ -1880,7 +1952,12 @@ mod tests {
                         .count() as i64
                         >= x.spec.replicas
             }),
-            Kind::Pod | Kind::Lease | Kind::Service | Kind::Volume | Kind::VolumeClaim => {
+            Kind::Pod
+            | Kind::Lease
+            | Kind::Service
+            | Kind::Ingress
+            | Kind::Volume
+            | Kind::VolumeClaim => {
                 unreachable!("not generated")
             }
         })
