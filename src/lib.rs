@@ -6,4 +6,4 @@ pub mod reconcile;
 
 pub use deps::{dependency_problems, DependencyProblem, ProblemKind};
 pub use plan::{plan, Plan, Proposed};
-pub use reconcile::{reconcile, Action, State};
+pub use reconcile::{reconcile, Action, ScaleToZeroInput, State};
