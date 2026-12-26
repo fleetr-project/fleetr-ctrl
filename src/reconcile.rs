@@ -58,8 +58,19 @@
 //!    number of live owned Pods and `readyReplicas` the live owned Pods that
 //!    are Ready (the same `pod_live` test as above, so a dead Pod awaiting
 //!    deletion does not count). An [`Action::UpdateDeploymentStatus`] is
-//!    emitted only when those counts differ from `status`, so a steady cluster
-//!    produces no writes.
+//!    emitted only when the computed status differs from `status`, so a
+//!    steady cluster produces no writes.
+//! 8. Scale-to-zero (docs/scale-to-zero.md in fleetr, fleetr-ctrl#28). An
+//!    opted-in Deployment's effective target replaces `spec.replicas` in
+//!    every rule above: `0` while asleep or after an idle window with fresh
+//!    activity reports, `wakeReplicas` from a wake until one idle window
+//!    after it first becomes ready (warm-up and cooldown in one), and
+//!    `spec.replicas` otherwise. Missing or stale activity data fails
+//!    awake: it never scales a Deployment down and never wakes one. The
+//!    sleep/wake timestamps live in `status` (rule 7's write), so the state
+//!    machine is still a pure function of [`State`] plus `now_ms` and
+//!    survives controller restarts. Scale-down deletes through the surplus
+//!    path, ungated by `dependsOn`; scale-up, wake included, stays gated.
 
 use fleetr_api::types::{
     Deployment, DeploymentStatus, Ingress, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase,
@@ -92,6 +103,28 @@ pub struct State {
     // shortcut: fleetr-api has no uid or creation revision in ObjectMeta, so the
     // caller supplies it; replace this map with a metadata field once one exists.
     pub created_revs: BTreeMap<String, u64>,
+    /// Scale-to-zero activity inputs per Deployment name, aggregated by the
+    /// caller from the agents' per-Service reports (docs/scale-to-zero.md
+    /// section 2 in fleetr; fleetr#141 produces them). A Deployment missing
+    /// here has no activity data, which fails awake and never wakes.
+    pub activity: BTreeMap<String, ScaleToZeroInput>,
+}
+
+/// What the caller knows about one Deployment's Service traffic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScaleToZeroInput {
+    /// Latest accepted connection across the Deployment's Services in fresh
+    /// reports, or `None` when no fresh report has ever seen one. This —
+    /// never the idle baseline — is what wakes an asleep Deployment.
+    pub last_activity_ms: Option<u64>,
+    /// Idle-since time: `max(last_activity_ms, latest observedSinceMs)`
+    /// over fresh reports, so absence of connections is only proven for the
+    /// interval every current reporter was watching. `None` when unknown.
+    pub idle_since_ms: Option<u64>,
+    /// Whether fresh reports cover the Deployment's Services at all.
+    /// Scale-down requires this positive evidence; stale or missing
+    /// reports are never idle.
+    pub fresh_reports: bool,
 }
 
 /// A write the caller should perform against the API server.
@@ -110,11 +143,11 @@ pub enum Action {
         name: String,
     },
     CreatePod(Pod),
-    /// Set the Deployment's `status` to these observed counts (rule 5).
+    /// Set the Deployment's whole `status`: observed counts plus the
+    /// scale-to-zero state (rules 7 and 8).
     UpdateDeploymentStatus {
         name: String,
-        replicas: u64,
-        ready_replicas: u64,
+        status: DeploymentStatus,
     },
 }
 
@@ -157,11 +190,17 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 name: p.metadata.name.clone(),
             });
         }
-        let observed = DeploymentStatus {
+        let mut observed = DeploymentStatus {
             replicas: live.len() as u64,
             ready_replicas: live.iter().filter(|p| p.status.ready).count() as u64,
+            // Scale-to-zero fields start from the recorded state;
+            // effective_target applies the transition rules to them.
+            scaled_to_zero: d.status.scaled_to_zero,
+            scaled_to_zero_since_ms: d.status.scaled_to_zero_since_ms,
+            awake_since_ms: d.status.awake_since_ms,
+            wake_ready_since_ms: d.status.wake_ready_since_ms,
         };
-        let want = d.spec.replicas.max(0) as usize;
+        let want = s.effective_target(d, observed.ready_replicas, &mut observed);
         let outdated: Vec<&Pod> = live
             .iter()
             .copied()
@@ -261,8 +300,7 @@ pub fn reconcile(s: &State) -> Vec<Action> {
         if d.status != observed {
             actions.push(Action::UpdateDeploymentStatus {
                 name: d.metadata.name.clone(),
-                replicas: observed.replicas,
-                ready_replicas: observed.ready_replicas,
+                status: observed,
             });
         }
     }
@@ -270,6 +308,99 @@ pub fn reconcile(s: &State) -> Vec<Action> {
 }
 
 impl State {
+    /// The effective Pod target for `d` (rule 8), applying the
+    /// scale-to-zero transition rules to `status` in place. Rows are
+    /// evaluated in the order of docs/scale-to-zero.md section 4, first
+    /// match wins; the status set/clear rules are its section 6.
+    fn effective_target(
+        &self,
+        d: &Deployment,
+        ready_replicas: u64,
+        status: &mut DeploymentStatus,
+    ) -> usize {
+        let replicas = d.spec.replicas.max(0) as usize;
+        let Some(opt) = &d.spec.scale_to_zero else {
+            // Not opted in (row 1); removing the block also resets the
+            // recorded sleep/wake state (disable, section 6).
+            status.scaled_to_zero = false;
+            status.scaled_to_zero_since_ms = 0;
+            status.awake_since_ms = 0;
+            status.wake_ready_since_ms = 0;
+            return replicas;
+        };
+        let window_ms = (opt.idle_after_seconds.max(0) as u64).saturating_mul(1000);
+        // Defensive clamp: validation already requires
+        // 1 <= wakeReplicas <= replicas for stored objects.
+        let wake = (opt.wake_replicas.max(0) as usize).min(replicas);
+        let input = self
+            .activity
+            .get(&d.metadata.name)
+            .copied()
+            .unwrap_or_default();
+        // Report times in the controller's future are clamped, not trusted
+        // (section 2); the force-wake label counts as activity (section 6).
+        let last_activity = [input.last_activity_ms, force_wake_ms(d)]
+            .into_iter()
+            .flatten()
+            .map(|t| t.min(self.now_ms))
+            .max();
+
+        if status.scaled_to_zero {
+            // Rows 2 and 3: only activity newer than the sleep wakes.
+            // Missing data, a restarted agent's never-connected baseline,
+            // and stale pre-sleep reports all leave it asleep.
+            if last_activity.is_some_and(|t| t > status.scaled_to_zero_since_ms) {
+                status.scaled_to_zero = false;
+                status.scaled_to_zero_since_ms = 0;
+                status.awake_since_ms = self.now_ms;
+                status.wake_ready_since_ms = 0;
+                return wake;
+            }
+            return 0;
+        }
+        // First ready observation after a wake anchors warm-up/cooldown.
+        if status.awake_since_ms != 0
+            && status.wake_ready_since_ms == 0
+            && ready_replicas >= wake as u64
+        {
+            status.wake_ready_since_ms = self.now_ms;
+        }
+        if status.awake_since_ms != 0 {
+            // Row 4: awake after a wake, not yet ready. No expiry: a wake
+            // whose Pods never become ready stays broken-awake at
+            // wakeReplicas, never asleep and never at replicas.
+            if status.wake_ready_since_ms == 0 {
+                return wake;
+            }
+            // Row 5: within one idle window of first becoming ready.
+            // Both warm-up (activity does not yet raise the target past
+            // wakeReplicas) and cooldown (cannot fall back asleep).
+            if self.now_ms < status.wake_ready_since_ms.saturating_add(window_ms) {
+                return wake;
+            }
+        }
+        // Row 7: fall asleep only on positive evidence — fresh reports
+        // whose idle-since time is at least one window ago. A force-wake
+        // newer than the idle baseline restarts the idle clock.
+        let idle_since = [input.idle_since_ms, force_wake_ms(d)]
+            .into_iter()
+            .flatten()
+            .map(|t| t.min(self.now_ms))
+            .max();
+        if input.fresh_reports
+            && idle_since.is_some_and(|t| self.now_ms >= t.saturating_add(window_ms))
+        {
+            status.scaled_to_zero = true;
+            status.scaled_to_zero_since_ms = self.now_ms;
+            status.awake_since_ms = 0;
+            status.wake_ready_since_ms = 0;
+            return 0;
+        }
+        // Rows 6 and 8: activity inside the window, or anything unknown
+        // (missing/stale reports) — fail awake at the full target.
+        replicas
+    }
+
     /// A missing lease counts as expired: the Node never proved it is alive.
     fn lease_expired(&self, node: &str) -> bool {
         self.leases
@@ -452,6 +583,15 @@ impl State {
     }
 }
 
+/// The `force-wake-ms` label on the Deployment itself (not the Pod
+/// template, whose labels are selector identity): an operator-set
+/// timestamp the controller treats as activity. A non-numeric, negative,
+/// or overflowing value is ignored, not an error — a typo must not make
+/// the Deployment unapplyable (docs/scale-to-zero.md section 6).
+fn force_wake_ms(d: &Deployment) -> Option<u64> {
+    d.metadata.labels.get("force-wake-ms")?.parse().ok()
+}
+
 /// Whether `p` still matches `d`'s Pod template (rule 5): same labels and spec,
 /// ignoring the scheduler-set `node_name` and the status.
 // hypothesis: API-server defaulting never rewrites a created Pod's spec or labels;
@@ -495,8 +635,8 @@ mod tests {
     use super::*;
     use fleetr_api::types::{
         AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, IngressRule,
-        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ServicePort,
-        ServiceSpec, ServiceStatus, VolumeClaimSpec, VolumeSpec,
+        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ScaleToZero,
+        ServicePort, ServiceSpec, ServiceStatus, VolumeClaimSpec, VolumeSpec,
     };
 
     const TTL: u64 = 10;
@@ -597,6 +737,7 @@ mod tests {
             now_ms: 100,
             lease_ttl_ms: TTL,
             created_revs: BTreeMap::new(),
+            activity: BTreeMap::new(),
         }
         .with_lease("n1", 100)
     }
@@ -707,6 +848,7 @@ mod tests {
         d.status = DeploymentStatus {
             replicas: 3,
             ready_replicas: 3,
+            ..Default::default()
         };
         let s = state(
             vec![d],
@@ -727,6 +869,7 @@ mod tests {
         d.status = DeploymentStatus {
             replicas: 1,
             ready_replicas: 1,
+            ..Default::default()
         };
         let s = state(vec![d], vec![running("web-0", "web", "n1")]);
         assert_eq!(reconcile(&s), []);
@@ -1451,6 +1594,350 @@ mod tests {
         assert_eq!((created(&a), deleted(&a)), (vec![], vec!["web-1"]));
     }
 
+    // ---- scale-to-zero (rule 8) ----
+
+    /// Opted in: replicas 3, idle window 10s, wakeReplicas 1.
+    fn opted(name: &str) -> Deployment {
+        let mut d = deployment(name, 3);
+        d.spec.scale_to_zero = Some(ScaleToZero {
+            idle_after_seconds: 10,
+            wake_replicas: 1,
+        });
+        d
+    }
+
+    fn asleep(name: &str, since_ms: u64) -> Deployment {
+        let mut d = opted(name);
+        d.status = DeploymentStatus {
+            scaled_to_zero: true,
+            scaled_to_zero_since_ms: since_ms,
+            ..Default::default()
+        };
+        d
+    }
+
+    /// Move the clock to `t`, keeping n1's lease fresh.
+    fn at(mut s: State, t: u64) -> State {
+        s.now_ms = t;
+        s.leases.insert("n1".into(), t);
+        s
+    }
+
+    fn activity(s: &mut State, name: &str, last: Option<u64>, idle: Option<u64>, fresh: bool) {
+        s.activity.insert(
+            name.into(),
+            ScaleToZeroInput {
+                last_activity_ms: last,
+                idle_since_ms: idle,
+                fresh_reports: fresh,
+            },
+        );
+    }
+
+    fn status_of(a: &[Action]) -> Option<DeploymentStatus> {
+        a.iter().find_map(|x| match x {
+            Action::UpdateDeploymentStatus { status, .. } => Some(status.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn idle_past_the_window_with_fresh_reports_falls_asleep_then_writes_nothing() {
+        let mut d = opted("web");
+        d.status = DeploymentStatus {
+            replicas: 3,
+            ready_replicas: 3,
+            ..Default::default()
+        };
+        let pods = vec![
+            running("web-0", "web", "n1"),
+            running("web-1", "web", "n1"),
+            running("web-2", "web", "n1"),
+        ];
+        // One millisecond short of the window: still awake, no actions.
+        let mut s = at(state(vec![d.clone()], pods.clone()), 9_999);
+        activity(&mut s, "web", Some(0), Some(0), true);
+        assert_eq!(reconcile(&s), []);
+        // Exactly one window idle: fall asleep, deleting every Pod.
+        let mut s = at(state(vec![d], pods), 10_000);
+        activity(&mut s, "web", Some(0), Some(0), true);
+        let a = reconcile(&s);
+        assert_eq!(deleted(&a), ["web-2", "web-1", "web-0"]);
+        let st = status_of(&a).expect("sleep transition is written");
+        assert!(st.scaled_to_zero);
+        assert_eq!(st.scaled_to_zero_since_ms, 10_000);
+        assert_eq!((st.awake_since_ms, st.wake_ready_since_ms), (0, 0));
+        apply(&mut s, &a);
+        // Counts settle to 0/0, then steady asleep emits no writes at all.
+        let a = reconcile(&s);
+        assert_eq!(status_updates(&a), [("web", 0, 0)]);
+        apply(&mut s, &a);
+        assert_eq!(reconcile(&s), []);
+        s = at(s, 999_999);
+        assert_eq!(reconcile(&s), [], "asleep with no new activity is steady");
+    }
+
+    #[test]
+    fn missing_or_stale_activity_data_fails_awake() {
+        let pods = vec![
+            running("web-0", "web", "n1"),
+            running("web-1", "web", "n1"),
+            running("web-2", "web", "n1"),
+        ];
+        // No input at all: target stays replicas however old the clock is.
+        let s = at(state(vec![opted("web")], pods.clone()), 999_999);
+        assert_eq!(reconcile_pods(&s), []);
+        // Stale reports claiming a long idle: never idle evidence.
+        let mut s = at(state(vec![opted("web")], pods.clone()), 999_999);
+        activity(&mut s, "web", Some(0), Some(0), false);
+        assert_eq!(reconcile_pods(&s), []);
+        // Fresh reports but idle-since unknown.
+        let mut s = at(state(vec![opted("web")], pods), 999_999);
+        activity(&mut s, "web", None, None, true);
+        assert_eq!(reconcile_pods(&s), []);
+        // Never slept and no Pods yet: creates the full replica count.
+        let s = at(state(vec![opted("web")], vec![]), 999_999);
+        assert_eq!(created(&reconcile(&s)), ["web-0", "web-1", "web-2"]);
+    }
+
+    #[test]
+    fn wake_creates_wake_replicas_then_warm_up_then_full_replicas() {
+        // Asleep since 5000; a connection at 6000 wakes to wakeReplicas=1,
+        // not to replicas=3.
+        let mut s = at(state(vec![asleep("web", 5_000)], vec![]), 6_000);
+        activity(&mut s, "web", Some(6_000), Some(6_000), true);
+        let a = reconcile(&s);
+        assert_eq!(created(&a), ["web-0"]);
+        let st = status_of(&a).expect("wake transition is written");
+        assert!(!st.scaled_to_zero);
+        assert_eq!(
+            (
+                st.scaled_to_zero_since_ms,
+                st.awake_since_ms,
+                st.wake_ready_since_ms
+            ),
+            (0, 6_000, 0)
+        );
+        apply(&mut s, &a);
+        // Not yet ready: parked at wakeReplicas, no churn (row 4).
+        s = at(s, 6_500);
+        assert_eq!(reconcile_pods(&s), []);
+        // First ready at 7000 anchors warm-up/cooldown.
+        s.pods[0].spec.node_name = Some("n1".into());
+        s.pods[0].status.phase = PodPhase::Running;
+        s.pods[0].status.ready = true;
+        s = at(s, 7_000);
+        let a = reconcile(&s);
+        assert_eq!(created(&a), [] as [&str; 0]);
+        assert_eq!(status_of(&a).unwrap().wake_ready_since_ms, 7_000);
+        apply(&mut s, &a);
+        // Continued activity inside warm-up does not raise the target.
+        activity(&mut s, "web", Some(16_000), Some(16_000), true);
+        s = at(s, 16_999);
+        assert_eq!(reconcile_pods(&s), []);
+        // Warm-up over and activity inside the idle window: full replicas.
+        s = at(s, 17_000);
+        assert_eq!(created(&reconcile(&s)), ["web-1", "web-2"]);
+    }
+
+    #[test]
+    fn cooldown_blocks_sleep_and_flapping_inside_it_makes_no_churn() {
+        // Woke at 6000, ready at 7000, only traffic was the waking
+        // connection: idle-since 6000 is a full window old at 16000, but
+        // cooldown runs to 17000.
+        let mut d = opted("web");
+        d.status = DeploymentStatus {
+            replicas: 1,
+            ready_replicas: 1,
+            awake_since_ms: 6_000,
+            wake_ready_since_ms: 7_000,
+            ..Default::default()
+        };
+        let mut s = at(state(vec![d], vec![running("web-0", "web", "n1")]), 16_000);
+        activity(&mut s, "web", Some(6_000), Some(6_000), true);
+        assert_eq!(reconcile(&s), [], "cooldown: no delete, no writes");
+        // Exactly at cooldown expiry the idle window since the waking
+        // connection has also elapsed: fall asleep.
+        s = at(s, 17_000);
+        let a = reconcile(&s);
+        assert_eq!(deleted(&a), ["web-0"]);
+        assert!(status_of(&a).unwrap().scaled_to_zero);
+        // Bursts of activity inside cooldown change nothing either: the
+        // target stays wakeReplicas, so no create/delete churn.
+        let mut d = opted("web");
+        d.status = DeploymentStatus {
+            replicas: 1,
+            ready_replicas: 1,
+            awake_since_ms: 6_000,
+            wake_ready_since_ms: 7_000,
+            ..Default::default()
+        };
+        let mut s = at(state(vec![d], vec![running("web-0", "web", "n1")]), 16_000);
+        for t in [16_100, 16_500, 16_999] {
+            activity(&mut s, "web", Some(t), Some(t), true);
+            s = at(s, t);
+            assert_eq!(reconcile_pods(&s), [], "flap at {t}");
+        }
+    }
+
+    #[test]
+    fn asleep_is_not_woken_by_old_missing_or_baseline_data_but_force_wake_works() {
+        // Activity at exactly the sleep time is pre-sleep traffic.
+        let mut s = at(state(vec![asleep("web", 5_000)], vec![]), 9_000);
+        activity(&mut s, "web", Some(5_000), Some(5_000), true);
+        assert_eq!(reconcile(&s), []);
+        // Agent restart baseline: idle-since moved, but no connection seen.
+        activity(&mut s, "web", None, Some(9_000), true);
+        assert_eq!(reconcile(&s), []);
+        // No input at all.
+        s.activity.clear();
+        assert_eq!(reconcile(&s), []);
+        // Force-wake label newer than the sleep wakes it.
+        s.deployments[0]
+            .metadata
+            .labels
+            .insert("force-wake-ms".into(), "6000".into());
+        assert_eq!(created(&reconcile(&s)), ["web-0"]);
+        // Stale, non-numeric, and negative label values are ignored.
+        for v in ["5000", "soon", "-5", "99999999999999999999999"] {
+            s.deployments[0]
+                .metadata
+                .labels
+                .insert("force-wake-ms".into(), v.into());
+            assert_eq!(reconcile(&s), [], "label {v:?} must not wake");
+        }
+    }
+
+    #[test]
+    fn scale_down_is_ungated_and_wake_is_gated_by_depends_on() {
+        // Awake and idle, dependency missing: Pods still deleted.
+        let web = needs(opted("web"), Kind::Deployment, "db");
+        let mut s = at(
+            state(vec![web], vec![running("web-0", "web", "n1")]),
+            10_000,
+        );
+        activity(&mut s, "web", Some(0), Some(0), true);
+        assert_eq!(deleted(&reconcile(&s)), ["web-0"]);
+        // Asleep, activity arrives, dependency still missing: the wake is
+        // recorded but no Pod is created until the dependency is Ready.
+        let web = needs(asleep("web", 5_000), Kind::Deployment, "db");
+        let mut s = at(state(vec![web], vec![]), 6_000);
+        activity(&mut s, "web", Some(6_000), Some(6_000), true);
+        let a = reconcile(&s);
+        assert_eq!(created(&a), [] as [&str; 0]);
+        assert_eq!(status_of(&a).unwrap().awake_since_ms, 6_000);
+        apply(&mut s, &a);
+        s.deployments.push(deployment("db", 0));
+        assert_eq!(created(&reconcile(&s)), ["web-0"]);
+    }
+
+    #[test]
+    fn disabling_scale_to_zero_resets_status_and_restores_replicas() {
+        let mut d = asleep("web", 5_000);
+        d.spec.scale_to_zero = None;
+        d.spec.replicas = 2;
+        let s = at(state(vec![d], vec![]), 6_000);
+        let a = reconcile(&s);
+        assert_eq!(created(&a), ["web-0", "web-1"]);
+        let st = status_of(&a).unwrap();
+        assert_eq!(
+            (
+                st.scaled_to_zero,
+                st.scaled_to_zero_since_ms,
+                st.awake_since_ms,
+                st.wake_ready_since_ms
+            ),
+            (false, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn random_activity_timelines_never_churn_or_exceed_replicas() {
+        // Seeded simulation: random connections and report freshness over
+        // a timeline; created Pods become Ready on the next step.
+        for seed in 1..=50u64 {
+            let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut s = at(state(vec![opted("web")], vec![]), 0);
+            let mut last_conn: Option<u64> = None;
+            let mut observed_since = 0u64;
+            for step in 0..200u64 {
+                let t = step * 1_000;
+                if r.chance(4) {
+                    last_conn = Some(t);
+                }
+                if r.chance(20) {
+                    observed_since = t; // agent restart resets the baseline
+                }
+                let fresh = !r.chance(5);
+                let idle = Some(last_conn.unwrap_or(0).max(observed_since));
+                activity(&mut s, "web", last_conn, idle, fresh);
+                s = at(s, t);
+                let a = reconcile(&s);
+                assert!(
+                    created(&a).is_empty() || deleted(&a).is_empty(),
+                    "seed {seed} step {step}: create+delete churn {a:?}"
+                );
+                if s.deployments[0].status.scaled_to_zero
+                    && !last_conn
+                        .is_some_and(|c| c > s.deployments[0].status.scaled_to_zero_since_ms)
+                {
+                    assert!(
+                        created(&a).is_empty(),
+                        "seed {seed} step {step}: asleep without new activity created Pods"
+                    );
+                }
+                apply(&mut s, &a);
+                assert!(
+                    s.pods.len() <= 3,
+                    "seed {seed} step {step}: {} Pods exceed replicas",
+                    s.pods.len()
+                );
+                for p in &mut s.pods {
+                    p.spec.node_name = Some("n1".into());
+                    p.status.phase = PodPhase::Running;
+                    p.status.ready = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sleep_wake_sleep_converges() {
+        // 3 awake -> idle -> 0 -> connection -> 1 -> idle -> 0, applying
+        // every action and marking Pods Ready between passes.
+        let mut s = at(state(vec![opted("web")], vec![]), 0);
+        activity(&mut s, "web", Some(0), Some(0), true);
+        let settle = |s: &mut State| {
+            for _ in 0..10 {
+                let a = reconcile(s);
+                if a.is_empty() {
+                    return;
+                }
+                apply(s, &a);
+                for p in &mut s.pods {
+                    p.spec.node_name = Some("n1".into());
+                    p.status.phase = PodPhase::Running;
+                    p.status.ready = true;
+                }
+            }
+            panic!("no fixpoint: {:?}", reconcile(s));
+        };
+        settle(&mut s);
+        assert_eq!(s.pods.len(), 3);
+        s = at(s, 10_000);
+        settle(&mut s);
+        assert_eq!(s.pods.len(), 0);
+        assert!(s.deployments[0].status.scaled_to_zero);
+        activity(&mut s, "web", Some(20_000), Some(20_000), true);
+        s = at(s, 20_000);
+        settle(&mut s);
+        assert_eq!(s.pods.len(), 1, "wake target, warm-up holds");
+        s = at(s, 40_000);
+        settle(&mut s);
+        assert_eq!(s.pods.len(), 0);
+        assert!(s.deployments[0].status.scaled_to_zero);
+    }
+
     // ---- ownership and garbage collection (rule 6) ----
 
     fn owner_ref(name: &str, incarnation: u64) -> OwnerRef {
@@ -1670,17 +2157,10 @@ mod tests {
                     assert_eq!(p.validate(), Ok(()));
                     s.pods.push(p.clone());
                 }
-                Action::UpdateDeploymentStatus {
-                    name,
-                    replicas,
-                    ready_replicas,
-                } => {
+                Action::UpdateDeploymentStatus { name, status } => {
                     let d = s.deployments.iter_mut().find(|d| &d.metadata.name == name);
                     let d = d.expect("updated deployment exists");
-                    d.status = DeploymentStatus {
-                        replicas: *replicas,
-                        ready_replicas: *ready_replicas,
-                    };
+                    d.status = status.clone();
                 }
             }
         }
@@ -1689,11 +2169,9 @@ mod tests {
     fn status_updates(a: &[Action]) -> Vec<(&str, u64, u64)> {
         a.iter()
             .filter_map(|a| match a {
-                Action::UpdateDeploymentStatus {
-                    name,
-                    replicas,
-                    ready_replicas,
-                } => Some((name.as_str(), *replicas, *ready_replicas)),
+                Action::UpdateDeploymentStatus { name, status } => {
+                    Some((name.as_str(), status.replicas, status.ready_replicas))
+                }
                 _ => None,
             })
             .collect()
