@@ -129,6 +129,8 @@ fn kind_of(s: &str) -> Option<Kind> {
         Kind::Lease,
         Kind::Volume,
         Kind::VolumeClaim,
+        Kind::Role,
+        Kind::Binding,
     ]
     .into_iter()
     .find(|k| format!("{k:?}") == s)
@@ -189,6 +191,7 @@ mod tests {
                 ready: true,
                 log_address: None,
                 pod_cidr: None,
+                address: None,
             },
         }
     }

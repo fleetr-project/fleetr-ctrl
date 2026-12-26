@@ -302,6 +302,7 @@ mod tests {
                 ready: true,
                 log_address: None,
                 pod_cidr: None,
+                address: None,
             },
         }
     }
