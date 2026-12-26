@@ -434,9 +434,10 @@ impl State {
                 .deployments
                 .iter()
                 .any(|d| d.metadata.name == dep.name && self.deployment_ready(d)),
-            // fleetr-api validation rejects `dependsOn` targets of kind Lease (a Lease has no
-            // readiness), so this is unreachable for stored objects; block defensively.
-            Kind::Lease => false,
+            // fleetr-api validation rejects `dependsOn` targets of kind Lease, Role, or
+            // Binding (none has readiness), so this is unreachable for stored objects;
+            // block defensively.
+            Kind::Lease | Kind::Role | Kind::Binding => false,
             Kind::Service => self.service_ready(&dep.name),
             Kind::Ingress => self.ingress_ready(&dep.name),
             Kind::Volume => self.volume_ready(&dep.name),
@@ -576,6 +577,7 @@ mod tests {
                 ready,
                 log_address: None,
                 pod_cidr: None,
+                address: None,
             },
         }
     }
@@ -1957,7 +1959,9 @@ mod tests {
             | Kind::Service
             | Kind::Ingress
             | Kind::Volume
-            | Kind::VolumeClaim => {
+            | Kind::VolumeClaim
+            | Kind::Role
+            | Kind::Binding => {
                 unreachable!("not generated")
             }
         })
