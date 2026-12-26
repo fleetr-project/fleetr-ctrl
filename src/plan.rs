@@ -292,9 +292,7 @@ mod tests {
             },
             status: NodeStatus {
                 ready: true,
-                log_address: None,
-                pod_cidr: None,
-                address: None,
+                ..Default::default()
             },
         }
     }
