@@ -20,7 +20,12 @@
 //!    Node: live; Service: cluster IP allocated and at least one endpoint Pod
 //!    live and ready; Ingress: every rule's backend Service Ready on the
 //!    named port; Volume: replica chain set and fully live; VolumeClaim:
-//!    bound to a Ready Volume). Scale-down and cleanup are never gated.
+//!    bound to a Ready Volume). Scale-to-zero exception (rule 8,
+//!    docs/scale-to-zero.md section 5): an opted-in Deployment recorded
+//!    asleep is Ready for gating, as is a Service whose unambiguous
+//!    backend is asleep (and an Ingress fronting only such Services);
+//!    creating dependents never wakes the dependency. Scale-down and
+//!    cleanup are never gated.
 //!    `template.spec.nodeName` is ignored: created Pods are always unscheduled
 //!    (use `nodeSelector` to constrain placement).
 //! 5. Rolling update. A live owned Pod is *outdated* when its labels differ from
@@ -498,6 +503,30 @@ impl State {
         ready >= d.spec.replicas.max(0) as usize
     }
 
+    /// Healthy-asleep (docs/scale-to-zero.md section 5): opted in and
+    /// recorded asleep. Both halves are required, so a forged or stale
+    /// `scaledToZero` on a Deployment that never opted in grants nothing.
+    fn asleep(d: &Deployment) -> bool {
+        d.spec.scale_to_zero.is_some() && d.status.scaled_to_zero
+    }
+
+    /// Whether `svc`'s backend is unambiguous in the section 2 sense --
+    /// exactly one opted-in Deployment's template labels are a superset
+    /// of the selector -- and that Deployment is recorded asleep. An
+    /// ambiguous backend (two opted-in matches) gets no exception:
+    /// scale-to-zero refuses to guess which one a connection would wake.
+    fn asleep_backend(&self, svc: &Service) -> bool {
+        let mut matches = self.deployments.iter().filter(|d| {
+            d.spec.scale_to_zero.is_some()
+                && svc
+                    .spec
+                    .selector
+                    .iter()
+                    .all(|(k, v)| d.spec.template.labels.get(k) == Some(v))
+        });
+        matches!((matches.next(), matches.next()), (Some(d), None) if Self::asleep(d))
+    }
+
     /// A Volume is Ready when it exists, its replica chain `spec.nodes` is set
     /// with exactly `spec.replicas` entries, and every Node in the chain is live.
     // shortcut: Volume has no status field yet, so readiness is derived from the
@@ -520,18 +549,22 @@ impl State {
     /// that endpoint's IP. The status is controller-written and may lag the
     /// snapshot, so the endpoint is re-checked against the Pods here rather
     /// than trusted: a deleted or unready endpoint Pod does not count.
+    /// Exception (docs/scale-to-zero.md section 5): a Service whose
+    /// unambiguous backend is recorded asleep is Ready for gating with
+    /// zero endpoints -- the first connection through it wakes the
+    /// backend, so dependents must not park forever.
     fn service_ready(&self, name: &str) -> bool {
         self.services.iter().any(|svc| {
             svc.metadata.name == name
                 && svc.status.cluster_ip.is_some()
-                && svc.status.endpoints.iter().any(|ep| {
+                && (svc.status.endpoints.iter().any(|ep| {
                     self.pods.iter().any(|p| {
                         p.metadata.name == ep.pod
                             && self.pod_live(p)
                             && p.status.ready
                             && p.status.pod_ip.as_deref() == Some(ep.ip.as_str())
                     })
-                })
+                }) || self.asleep_backend(svc))
         })
     }
 
@@ -561,10 +594,12 @@ impl State {
                 .pods
                 .iter()
                 .any(|p| p.metadata.name == dep.name && self.pod_live(p) && p.status.ready),
-            Kind::Deployment => self
-                .deployments
-                .iter()
-                .any(|d| d.metadata.name == dep.name && self.deployment_ready(d)),
+            // An asleep dependency satisfies the gate and creating the
+            // dependent never wakes it (docs/scale-to-zero.md section 5);
+            // the dependent's first connection through its Service does.
+            Kind::Deployment => self.deployments.iter().any(|d| {
+                d.metadata.name == dep.name && (self.deployment_ready(d) || Self::asleep(d))
+            }),
             // fleetr-api validation rejects `dependsOn` targets of kind Lease, Role, or
             // Binding (none has readiness), so this is unreachable for stored objects;
             // block defensively.
@@ -1255,6 +1290,104 @@ mod tests {
             "backend Service has no ready endpoint"
         );
         assert!(!starts(ingress("db", 80), None), "no Service at all");
+    }
+
+    #[test]
+    fn depends_on_asleep_deployment_satisfies_the_gate_without_waking_it() {
+        let web = || needs(deployment("web", 1), Kind::Deployment, "db");
+        // Asleep with zero Pods: the dependent starts, and nothing wakes
+        // db -- no db Pod is created and no status write clears its sleep.
+        let s = state(vec![web(), asleep("db", 50)], vec![]);
+        let a = reconcile(&s);
+        assert_eq!(created(&a), ["web-0"]);
+        assert!(
+            !a.iter().any(|x| matches!(
+                x,
+                Action::UpdateDeploymentStatus { name, status }
+                    if name == "db" && !status.scaled_to_zero
+            )),
+            "creating a dependent must not wake the dependency: {a:?}"
+        );
+        // Opted in but awake and not ready (waking, rolling out): gates
+        // the dependent (db itself still scales up, fail-awake).
+        let s = state(vec![web(), opted("db")], vec![]);
+        assert!(
+            !created(&reconcile(&s)).contains(&"web-0"),
+            "awake, zero ready"
+        );
+        // A recorded sleep without the opt-in grants nothing.
+        let mut forged = deployment("db", 3);
+        forged.status.scaled_to_zero = true;
+        forged.status.scaled_to_zero_since_ms = 50;
+        let s = state(vec![web(), forged], vec![]);
+        assert!(
+            !created(&reconcile(&s)).contains(&"web-0"),
+            "scaledToZero without spec.scaleToZero"
+        );
+    }
+
+    #[test]
+    fn depends_on_service_with_asleep_backend_satisfies_the_gate() {
+        let starts = |svc: Service, deployments: Vec<Deployment>| {
+            let mut s = volume_state(Kind::Service, "db");
+            s.deployments.extend(deployments);
+            s.services.push(svc);
+            created(&reconcile(&s)).contains(&"web-0")
+        };
+        // Zero endpoints, cluster IP allocated, unambiguous asleep
+        // backend: Ready for gating.
+        assert!(starts(
+            service("db", Some("10.96.0.1"), vec![]),
+            vec![asleep("db", 50)]
+        ));
+        // No cluster IP yet: the exception does not invent one.
+        assert!(
+            !starts(service("db", None, vec![]), vec![asleep("db", 50)]),
+            "no cluster IP yet"
+        );
+        // Backend awake with zero endpoints: broken, gates as today.
+        assert!(
+            !starts(service("db", Some("10.96.0.1"), vec![]), vec![opted("db")]),
+            "backend awake, no endpoints"
+        );
+        // Ambiguous backend: a second opted-in Deployment whose template
+        // also carries app=db. No exception, even though one is asleep.
+        let mut other = asleep("db2", 50);
+        other.spec.template.labels.insert("app".into(), "db".into());
+        assert!(
+            !starts(
+                service("db", Some("10.96.0.1"), vec![]),
+                vec![asleep("db", 50), other]
+            ),
+            "ambiguous backend gets no exception"
+        );
+    }
+
+    #[test]
+    fn depends_on_ingress_with_asleep_backend_satisfies_the_gate() {
+        let ingress = Ingress {
+            metadata: ObjectMeta {
+                name: "shop".into(),
+                ..Default::default()
+            },
+            spec: IngressSpec {
+                rules: vec![IngressRule {
+                    host: "shop.example.com".into(),
+                    path: "/".into(),
+                    backend_service: "db".into(),
+                    backend_port: 80,
+                }],
+            },
+        };
+        let starts = |deployments: Vec<Deployment>| {
+            let mut s = volume_state(Kind::Ingress, "shop");
+            s.deployments.extend(deployments);
+            s.ingresses.push(ingress.clone());
+            s.services.push(service("db", Some("10.96.0.1"), vec![]));
+            created(&reconcile(&s)).contains(&"web-0")
+        };
+        assert!(starts(vec![asleep("db", 50)]), "asleep backend");
+        assert!(!starts(vec![opted("db")]), "awake backend, no endpoints");
     }
 
     #[test]
