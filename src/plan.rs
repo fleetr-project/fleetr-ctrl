@@ -245,6 +245,7 @@ mod tests {
             },
             spec: DeploymentSpec {
                 replicas,
+                scale_to_zero: None,
                 selector: app.clone(),
                 template: PodTemplate {
                     labels: app,

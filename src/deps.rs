@@ -163,6 +163,7 @@ mod tests {
             },
             spec: DeploymentSpec {
                 replicas: 1,
+                scale_to_zero: None,
                 selector: BTreeMap::new(),
                 template: PodTemplate {
                     labels: BTreeMap::new(),
