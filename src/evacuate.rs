@@ -23,9 +23,12 @@
 //!
 //! Blocked Pods are reported with a reason instead of being silently
 //! dropped or planned: a Pod with no owning Deployment has no controller
-//! to recreate it elsewhere, and the sole Ready replica of a Deployment
-//! must not move until a replacement is Ready (moving it would take the
-//! Deployment to zero Ready Pods).
+//! to recreate it elsewhere, and at least one Ready replica of each
+//! Deployment stays unmoved per tick, so the last Ready replica not
+//! already planned to move must wait until a replacement is Ready
+//! (moving it would take the Deployment to zero Ready Pods). That holds
+//! even when every Ready replica sits on a draining Node: all but one
+//! may move, the remaining one is blocked.
 //!
 //! The default weights and thresholds in [`EvacuateConfig`] are a
 //! hypothesis: they are unverified without real load. Verification is the
@@ -136,8 +139,9 @@ pub struct PodMove {
 pub enum BlockedReason {
     /// No owning Deployment would recreate the Pod elsewhere.
     NoOwner,
-    /// The only Ready replica of its Deployment; moving it would take
-    /// the Deployment to zero Ready Pods.
+    /// The last Ready replica of its Deployment not already planned to
+    /// move this tick; moving it too would take the Deployment to zero
+    /// Ready Pods.
     SoleReadyReplica,
 }
 
@@ -239,6 +243,12 @@ pub fn plan_evacuation(input: &EvacuateInput, config: &EvacuateConfig) -> Evacua
         ..EvacuationPlan::default()
     };
 
+    // Ready replicas already planned to move, per Deployment. The
+    // blocked rule must account for them, not just the cluster-wide
+    // count: when every Ready replica sits on a draining Node, moving
+    // all of them would still take the Deployment to zero Ready Pods,
+    // so the last unmoved one is blocked instead.
+    let mut ready_moves_planned: BTreeMap<&str, usize> = BTreeMap::new();
     for (node, score) in draining {
         let mut pods: Vec<&PodPlacement> = input.pods.iter().filter(|p| p.node == *node).collect();
         pods.sort_by(|a, b| a.name.cmp(&b.name));
@@ -246,7 +256,13 @@ pub fn plan_evacuation(input: &EvacuateInput, config: &EvacuateConfig) -> Evacua
             let blocked = match &pod.owner_deployment {
                 None => Some(BlockedReason::NoOwner),
                 Some(owner)
-                    if pod.ready && ready_replicas.get(owner.as_str()).copied() == Some(1) =>
+                    if pod.ready
+                        && ready_moves_planned
+                            .get(owner.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            + 1
+                            >= ready_replicas.get(owner.as_str()).copied().unwrap_or(0) =>
                 {
                     Some(BlockedReason::SoleReadyReplica)
                 }
@@ -258,11 +274,18 @@ pub fn plan_evacuation(input: &EvacuateInput, config: &EvacuateConfig) -> Evacua
                     node: node.to_string(),
                     reason,
                 }),
-                None => plan.moves.push(PodMove {
-                    pod: pod.name.clone(),
-                    from_node: node.to_string(),
-                    risk_score: *score,
-                }),
+                None => {
+                    if pod.ready {
+                        if let Some(owner) = &pod.owner_deployment {
+                            *ready_moves_planned.entry(owner.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                    plan.moves.push(PodMove {
+                        pod: pod.name.clone(),
+                        from_node: node.to_string(),
+                        risk_score: *score,
+                    });
+                }
             }
         }
     }
@@ -425,6 +448,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn plan_never_moves_every_ready_replica_of_a_deployment() {
+        let config = EvacuateConfig {
+            max_concurrent_nodes: 2,
+            ..EvacuateConfig::default()
+        };
+        // Both Ready replicas of "web" sit on draining Nodes: moving
+        // both would take "web" to zero Ready Pods, so in the
+        // deterministic order the first moves and the last unmoved
+        // Ready replica is blocked.
+        let plan = plan_evacuation(
+            &input(
+                vec![node("n1", true, true), node("n2", true, true)],
+                vec![
+                    pod("web-0", "n1", Some("web"), true),
+                    pod("web-1", "n2", Some("web"), true),
+                ],
+            ),
+            &config,
+        );
+        let moved: Vec<&str> = plan.moves.iter().map(|m| m.pod.as_str()).collect();
+        assert_eq!(moved, ["web-0"]);
+        assert_eq!(
+            plan.blocked,
+            [BlockedPod {
+                pod: "web-1".to_string(),
+                node: "n2".to_string(),
+                reason: BlockedReason::SoleReadyReplica,
+            }]
+        );
+        // Same protection when all Ready replicas share one draining
+        // Node, and with three replicas all but one may move.
+        let plan = plan_evacuation(
+            &input(
+                vec![node("n1", true, true)],
+                vec![
+                    pod("web-0", "n1", Some("web"), true),
+                    pod("web-1", "n1", Some("web"), true),
+                    pod("web-2", "n1", Some("web"), true),
+                ],
+            ),
+            &EvacuateConfig::default(),
+        );
+        let moved: Vec<&str> = plan.moves.iter().map(|m| m.pod.as_str()).collect();
+        assert_eq!(moved, ["web-0", "web-1"]);
+        let blocked: Vec<&str> = plan.blocked.iter().map(|b| b.pod.as_str()).collect();
+        assert_eq!(blocked, ["web-2"]);
     }
 
     #[test]
