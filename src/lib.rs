@@ -2,6 +2,7 @@
 
 pub mod deps;
 pub mod evacuate;
+pub mod pack;
 pub mod plan;
 pub mod reconcile;
 pub mod rollback;
@@ -10,6 +11,10 @@ pub use deps::{dependency_problems, DependencyProblem, ProblemKind};
 pub use evacuate::{
     plan_evacuation, risk_score, BlockedPod, BlockedReason, EvacuateConfig, EvacuateInput,
     EvacuateState, EvacuationPlan, NodeRiskInput, PodMove, PodPlacement,
+};
+pub use pack::{
+    plan_packing, BlockedNode, MoveCost, PackBlockReason, PackConfig, PackInput, PackMove,
+    PackNode, PackPod, PackingPlan,
 };
 pub use plan::{plan, Plan, Proposed};
 pub use reconcile::{reconcile, Action, ScaleToZeroInput, State};
