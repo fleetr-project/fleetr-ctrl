@@ -300,7 +300,9 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
             let mut placed = None;
             for target in targets {
                 let usable = usable_capacity(capacity[target], input.config.headroom_percent);
-                if trial_used[target].saturating_add(pod.request) > usable {
+                // Compare in u128: saturating u64 addition would make
+                // a full u64::MAX target look like it still fits.
+                if u128::from(trial_used[target]) + u128::from(pod.request) > u128::from(usable) {
                     continue;
                 }
                 if let Some(group) = &pod.anti_affinity_group {
@@ -573,6 +575,43 @@ mod tests {
         ));
         assert_eq!(plan.invalid_pods, vec!["ghost"]);
         assert_eq!(plan.emptied_nodes, vec!["b"]);
+    }
+
+    #[test]
+    fn capacity_check_is_overflow_safe_at_u64_extremes() {
+        // Target a is exactly full at u64::MAX; saturating addition
+        // would make MAX + 10 look like MAX and wrongly admit the move.
+        let plan = plan_packing(&input(
+            vec![node("a", u64::MAX), node("b", 100)],
+            vec![pod("p1", "a", u64::MAX), pod("p2", "b", 10)],
+        ));
+        assert!(plan.moves.is_empty());
+        assert!(plan.emptied_nodes.is_empty());
+        assert_eq!(
+            plan.blocked_nodes
+                .iter()
+                .find(|b| b.node == "b")
+                .map(|b| (b.pod.as_str(), b.reason)),
+            Some(("p2", PackBlockReason::NoTargetCapacity))
+        );
+        // An exact fit at the extreme still packs: (MAX - 10) + 10.
+        let plan = plan_packing(&input(
+            vec![node("a", u64::MAX), node("b", 100)],
+            vec![pod("p1", "a", u64::MAX - 10), pod("p2", "b", 10)],
+        ));
+        assert_eq!(plan.emptied_nodes, vec!["b"]);
+        // A target whose existing Pods already sum past u64::MAX
+        // admits nothing more, however small.
+        let plan = plan_packing(&input(
+            vec![node("a", u64::MAX), node("b", 100)],
+            vec![
+                pod("p1", "a", u64::MAX),
+                pod("p2", "a", 10),
+                pod("p3", "b", 1),
+            ],
+        ));
+        assert!(plan.moves.iter().all(|m| m.to_node != "a"));
+        assert!(!plan.emptied_nodes.contains(&"b".to_string()));
     }
 
     #[test]
