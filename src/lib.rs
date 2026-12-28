@@ -4,6 +4,7 @@ pub mod deps;
 pub mod evacuate;
 pub mod plan;
 pub mod reconcile;
+pub mod rollback;
 
 pub use deps::{dependency_problems, DependencyProblem, ProblemKind};
 pub use evacuate::{
@@ -12,3 +13,7 @@ pub use evacuate::{
 };
 pub use plan::{plan, Plan, Proposed};
 pub use reconcile::{reconcile, Action, ScaleToZeroInput, State};
+pub use rollback::{
+    decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
+    RollbackState,
+};
