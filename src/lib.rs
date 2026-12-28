@@ -17,7 +17,9 @@ pub use pack::{
     PackNode, PackPod, PackingPlan,
 };
 pub use plan::{plan, Plan, Proposed};
-pub use reconcile::{reconcile, Action, ScaleToZeroInput, State};
+pub use reconcile::{
+    reconcile, reconcile_with_analysis, Action, RolloutAnalysisInput, ScaleToZeroInput, State,
+};
 pub use rollback::{
     decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
     RollbackState,
