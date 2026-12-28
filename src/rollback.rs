@@ -5,10 +5,11 @@
 //! rollout revision it belongs to, an explicit [`RollbackState`] the
 //! caller persists, and `now_ms`. It decides whether a Deployment rollout
 //! in progress may `Continue`, must `Pause` analysis for lack of data, or
-//! must `Rollback` because a threshold breach is sustained. It performs
-//! no rollback itself; executing the rollback in `reconcile`, the
-//! `rollout.analysis` schema/KCL surface, and wiring into the server loop
-//! are follow-up work.
+//! must `Rollback` because a threshold breach is sustained. Executing the
+//! decision is `reconcile`'s job (fleetr-ctrl#41: exactly one
+//! `Action::RollbackDeployment` per rollout revision); the
+//! `rollout.analysis` schema/KCL surface and wiring verdict production
+//! into the server loop are follow-up work.
 //!
 //! fleetr-ctrl does not depend on fleetr-metrics, so the verdict input is
 //! the minimal local [`AnalysisVerdict`] rather than that crate's
@@ -112,6 +113,11 @@ pub struct RollbackState {
     pub breach_times_ms: Vec<u64>,
     /// Latched once rollback is decided for `revision` (rule 3).
     pub rollback_decided: bool,
+    /// Latched by `reconcile` once it has emitted the rollback action for
+    /// `revision`, so the sticky decision (rule 3) produces exactly one
+    /// action per rollout revision. `decide_rollback` never sets it; a
+    /// new revision resets it with the rest of the state (rule 4).
+    pub rollback_action_emitted: bool,
 }
 
 /// Everything one analysis tick observes.

@@ -7,7 +7,7 @@
 //! [`reconcile`] and [`fleetr_sched::schedule`] to a fixed point and diffs the
 //! result against the input.
 
-use crate::reconcile::{reconcile, Action, State};
+use crate::reconcile::{reconcile_with_analysis, Action, State};
 use fleetr_api::types::{Deployment, Node, Pod, PodPhase};
 use std::collections::BTreeMap;
 
@@ -42,6 +42,9 @@ pub struct Plan {
     pub rescheduled: Vec<Move>,
     /// Nodes that would be marked NotReady.
     pub nodes_not_ready: Vec<String>,
+    /// Deployments whose rollout analysis would roll them back to the
+    /// previous template (reconcile rule 9).
+    pub rolled_back: Vec<String>,
     /// False when the passes did not settle within [`MAX_PASSES`].
     pub converged: bool,
 }
@@ -106,7 +109,14 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
     // when larger Deployments are planned.
     let mut replacements: Vec<String> = Vec::new();
     for _ in 0..MAX_PASSES {
-        let actions = reconcile(&s);
+        // Persist the analysis states across passes, as a real caller
+        // must, so a decided rollback is emitted exactly once.
+        let (actions, next_analysis) = reconcile_with_analysis(&s);
+        for (name, state) in next_analysis {
+            if let Some(input) = s.analysis.get_mut(&name) {
+                input.state = state;
+            }
+        }
         let binds = fleetr_sched::schedule(&s.nodes, &s.pods);
         if actions.is_empty() && binds.is_empty() {
             out.converged = true;
@@ -136,6 +146,13 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
                         .iter_mut()
                         .filter(|d| d.metadata.name == name)
                         .for_each(|d| d.status = status.clone()),
+                    Action::RollbackDeployment { name, template, .. } => {
+                        s.deployments
+                            .iter_mut()
+                            .filter(|d| d.metadata.name == name)
+                            .for_each(|d| d.spec.template = template.clone());
+                        out.rolled_back.push(name);
+                    }
                 }
             }
             continue;
@@ -312,6 +329,7 @@ mod tests {
             lease_ttl_ms: TTL,
             created_revs: BTreeMap::new(),
             activity: BTreeMap::new(),
+            analysis: BTreeMap::new(),
         }
     }
 

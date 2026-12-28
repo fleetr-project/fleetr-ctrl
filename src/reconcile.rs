@@ -76,10 +76,28 @@
 //!    machine is still a pure function of [`State`] plus `now_ms` and
 //!    survives controller restarts. Scale-down deletes through the surplus
 //!    path, ungated by `dependsOn`; scale-up, wake included, stays gated.
+//! 9. Metrics-driven rollback (fleetr-ctrl#41). For a Deployment the caller
+//!    supplies a [`RolloutAnalysisInput`] for, each pass feeds the verdict
+//!    to `rollback::decide_rollback` (a rollout is in progress while
+//!    outdated live Pods exist, rule 5). `Pause` parks the rollout: no
+//!    creates or deletes advance it, so insufficient data claims neither
+//!    progress nor rollback. `Rollback` also parks it and emits exactly
+//!    one [`Action::RollbackDeployment`] per rollout revision, naming the
+//!    previous revision/template the caller supplied; later verdicts for
+//!    that revision neither re-emit it nor resume the rollout, and a new
+//!    revision resets analysis. Dead-Pod cleanup (rule 2) and the status
+//!    write (rule 7) are never parked. Callers supplying analysis must use
+//!    [`reconcile_with_analysis`] and persist the returned
+//!    `RollbackState`s, or the exactly-once guarantee does not survive
+//!    across ticks.
 
+use crate::rollback::{
+    decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
+    RollbackState,
+};
 use fleetr_api::types::{
     Deployment, DeploymentStatus, Ingress, Kind, Node, ObjectMeta, OwnerRef, Pod, PodPhase,
-    Service, Volume, VolumeClaim,
+    PodTemplate, Service, Volume, VolumeClaim,
 };
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +131,42 @@ pub struct State {
     /// section 2 in fleetr; fleetr#141 produces them). A Deployment missing
     /// here has no activity data, which fails awake and never wakes.
     pub activity: BTreeMap<String, ScaleToZeroInput>,
+    /// Rollout-analysis inputs per Deployment name (rule 9). A Deployment
+    /// missing here is not analysed and reconciles exactly as before.
+    pub analysis: BTreeMap<String, RolloutAnalysisInput>,
+}
+
+/// What the caller knows about one Deployment's in-progress rollout
+/// analysis (rule 9): the current verdict plus the persisted decision
+/// state. The caller produces the verdict (mapping fleetr-metrics'
+/// `Verdict`, see `rollback` module docs) and records the previous
+/// revision/template before the rollout starts, for example from its
+/// revision history; `reconcile` cannot invent either, because `State`
+/// carries only the current Deployment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloutAnalysisInput {
+    /// Rollout revision under analysis, stable for the whole rollout
+    /// (for example the store revision of the template change). It must
+    /// not be the Deployment's latest `resource_version`, which status
+    /// writes bump; a changed revision resets analysis, including a
+    /// sticky rollback decision.
+    pub revision: u64,
+    /// The revision `previous_template` came from, when known. Carried
+    /// into the rollback action so the caller can log and audit the
+    /// target; `previous_template` is what actually gets restored.
+    pub previous_revision: Option<u64>,
+    /// Template to restore on rollback. `None` means the caller cannot
+    /// name a target yet: a decided rollback then parks the rollout
+    /// without emitting an action (and without consuming the
+    /// exactly-once emission) until a template is supplied.
+    pub previous_template: Option<PodTemplate>,
+    /// The latest analysis verdict for this rollout.
+    pub verdict: AnalysisVerdict,
+    /// Sustained-breach parameters for `decide_rollback`.
+    pub config: RollbackConfig,
+    /// Decision state persisted by the caller between ticks, as returned
+    /// by [`reconcile_with_analysis`] on the previous tick.
+    pub state: RollbackState,
 }
 
 /// What the caller knows about one Deployment's Service traffic.
@@ -154,13 +208,40 @@ pub enum Action {
         name: String,
         status: DeploymentStatus,
     },
+    /// Restore this Deployment's `spec.template` to `template` (rule 9):
+    /// the metrics-driven rollback of rollout revision `from_revision`
+    /// back to `to_revision`. Emitted exactly once per rollout revision;
+    /// applying it is a normal Deployment write, after which the caller
+    /// supplies the new revision and analysis resets.
+    RollbackDeployment {
+        name: String,
+        from_revision: u64,
+        to_revision: Option<u64>,
+        template: PodTemplate,
+    },
 }
 
 /// Compute the actions for one reconcile pass. Output order is deterministic:
 /// Node marks (by name), then garbage-collection deletes (by Pod name, rule 6),
 /// then per Deployment (by name) deletes, then creates, then the status update.
+///
+/// Callers that supply [`State::analysis`] must use
+/// [`reconcile_with_analysis`] instead and persist its returned states;
+/// this entry point discards them, so a rollback action could be emitted
+/// again on the next tick.
 pub fn reconcile(s: &State) -> Vec<Action> {
+    reconcile_with_analysis(s).0
+}
+
+/// [`reconcile`] plus the next rollout-analysis state per Deployment name
+/// (rule 9). The returned map covers every name in [`State::analysis`]:
+/// Deployments absent from `s.deployments` keep their input state
+/// unchanged. The caller persists the map and feeds each state back in
+/// the next tick's [`RolloutAnalysisInput`]; that persistence is what
+/// makes the rollback action exactly-once per rollout revision.
+pub fn reconcile_with_analysis(s: &State) -> (Vec<Action>, BTreeMap<String, RollbackState>) {
     let mut actions = Vec::new();
+    let mut next_analysis: BTreeMap<String, RollbackState> = BTreeMap::new();
 
     let mut nodes: Vec<&Node> = s.nodes.iter().collect();
     nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
@@ -211,9 +292,51 @@ pub fn reconcile(s: &State) -> Vec<Action> {
             .copied()
             .filter(|p| !pod_matches_template(p, d))
             .collect();
+        // Rule 9: feed the verdict to the rollback decision core. A
+        // rollout is in progress while outdated live Pods exist (rule 5);
+        // in steady state the decision is a no-op and nothing accumulates.
+        let mut park_rollout = false;
+        let mut rollback_action: Option<Action> = None;
+        if let Some(input) = s.analysis.get(&d.metadata.name) {
+            let (decision, mut next) = decide_rollback(
+                &input.config,
+                &input.state,
+                &RollbackInput {
+                    revision: input.revision,
+                    rollout_in_progress: !outdated.is_empty(),
+                    verdict: input.verdict,
+                    now_ms: s.now_ms,
+                },
+            );
+            match decision {
+                RollbackDecision::Continue => {}
+                RollbackDecision::Pause => park_rollout = true,
+                RollbackDecision::Rollback => {
+                    // Park whether or not the action can be emitted yet:
+                    // a decided rollback never resumes this revision.
+                    park_rollout = true;
+                    if !next.rollback_action_emitted {
+                        if let Some(template) = &input.previous_template {
+                            rollback_action = Some(Action::RollbackDeployment {
+                                name: d.metadata.name.clone(),
+                                from_revision: input.revision,
+                                to_revision: input.previous_revision,
+                                template: template.clone(),
+                            });
+                            next.rollback_action_emitted = true;
+                        }
+                    }
+                }
+            }
+            next_analysis.insert(d.metadata.name.clone(), next);
+        }
         let mut doomed: Vec<&Pod> = Vec::new();
         let mut create = 0;
-        if outdated.is_empty() {
+        if park_rollout {
+            // Rule 9: no creates or deletes advance a paused or
+            // rolling-back rollout. Dead-Pod cleanup above and the
+            // status write below still happen.
+        } else if outdated.is_empty() {
             if live.len() > want {
                 live.sort_by_key(|p| {
                     (
@@ -302,6 +425,9 @@ pub fn reconcile(s: &State) -> Vec<Action> {
                 status: Default::default(),
             }));
         }
+        if let Some(action) = rollback_action {
+            actions.push(action);
+        }
         if d.status != observed {
             actions.push(Action::UpdateDeploymentStatus {
                 name: d.metadata.name.clone(),
@@ -309,7 +435,14 @@ pub fn reconcile(s: &State) -> Vec<Action> {
             });
         }
     }
-    actions
+    // Analysis state for Deployments not observed this pass is preserved
+    // verbatim, so persisting the returned map never loses it.
+    for (name, input) in &s.analysis {
+        next_analysis
+            .entry(name.clone())
+            .or_insert_with(|| input.state.clone());
+    }
+    (actions, next_analysis)
 }
 
 impl State {
@@ -771,6 +904,7 @@ mod tests {
             lease_ttl_ms: TTL,
             created_revs: BTreeMap::new(),
             activity: BTreeMap::new(),
+            analysis: BTreeMap::new(),
         }
         .with_lease("n1", 100)
     }
@@ -2252,6 +2386,209 @@ mod tests {
 
     // ---- randomized convergence ----
 
+    // --- Rule 9: metrics-driven rollback execution (fleetr-ctrl#41) ---
+
+    /// `web` mid-rollout to image `oci:v2`: one Ready outdated Pod (the
+    /// previous template, image `oci:test`) and no current Pod yet, so an
+    /// unparked pass creates exactly one surge Pod.
+    fn rolling_state() -> State {
+        let mut d = deployment("web", 1);
+        d.spec.template.spec.containers[0].image = "oci:v2".into();
+        state(vec![d], vec![running("web-0", "web", "n1")])
+    }
+
+    fn analysis_input(
+        revision: u64,
+        verdict: AnalysisVerdict,
+        state: RollbackState,
+    ) -> RolloutAnalysisInput {
+        RolloutAnalysisInput {
+            revision,
+            previous_revision: Some(revision - 1),
+            previous_template: Some(deployment("web", 1).spec.template),
+            verdict,
+            config: RollbackConfig {
+                required_breaches: 3,
+                breach_window_ms: 60_000,
+            },
+            state,
+        }
+    }
+
+    /// One analysed tick at `now_ms`: feeds `verdict`, persists the
+    /// returned state into `persisted`, returns the Pod/rollback actions
+    /// (status writes filtered out).
+    fn analysed_tick(
+        base: &State,
+        revision: u64,
+        verdict: AnalysisVerdict,
+        now_ms: u64,
+        persisted: &mut RollbackState,
+    ) -> Vec<Action> {
+        let mut s = base.clone();
+        s.now_ms = now_ms;
+        // Keep the lease fresh at the tick time.
+        s.leases.insert("n1".into(), now_ms);
+        s.analysis.insert(
+            "web".into(),
+            analysis_input(revision, verdict, persisted.clone()),
+        );
+        let (actions, next) = reconcile_with_analysis(&s);
+        *persisted = next["web"].clone();
+        actions
+            .into_iter()
+            .filter(|a| !matches!(a, Action::UpdateDeploymentStatus { .. }))
+            .collect()
+    }
+
+    fn rollbacks(a: &[Action]) -> Vec<&Action> {
+        a.iter()
+            .filter(|x| matches!(x, Action::RollbackDeployment { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn sustained_breach_emits_exactly_one_rollback_and_parks_the_rollout() {
+        use AnalysisVerdict::{Breach, Healthy};
+        let base = rolling_state();
+        let mut persisted = RollbackState::default();
+        // Breaches below the required count: rollout still advances.
+        let a = analysed_tick(&base, 2, Breach, 1_000, &mut persisted);
+        assert!(rollbacks(&a).is_empty());
+        assert_eq!(created(&a).len(), 1, "first breach must not park: {a:?}");
+        let a = analysed_tick(&base, 2, Breach, 2_000, &mut persisted);
+        assert!(rollbacks(&a).is_empty());
+        // Third sustained breach: exactly one rollback action naming the
+        // previous revision/template, and no rollout progress this tick.
+        let a = analysed_tick(&base, 2, Breach, 3_000, &mut persisted);
+        assert_eq!(
+            a,
+            [Action::RollbackDeployment {
+                name: "web".into(),
+                from_revision: 2,
+                to_revision: Some(1),
+                template: deployment("web", 1).spec.template,
+            }]
+        );
+        // Stickiness end to end: later ticks, healthy or breaching, emit
+        // no second rollback and never resume revision 2 (no creates, no
+        // deletes of the outdated Pod).
+        for (verdict, now_ms) in [(Healthy, 4_000), (Breach, 5_000), (Healthy, 6_000)] {
+            let a = analysed_tick(&base, 2, verdict, now_ms, &mut persisted);
+            assert!(a.is_empty(), "parked after rollback, got {a:?}");
+        }
+        // A new revision resets analysis: the rollout may advance again
+        // and needs its own sustained breach to roll back.
+        let a = analysed_tick(&base, 3, Healthy, 7_000, &mut persisted);
+        assert_eq!(created(&a).len(), 1, "new revision unparks: {a:?}");
+        assert!(!persisted.rollback_decided);
+        assert!(!persisted.rollback_action_emitted);
+    }
+
+    #[test]
+    fn single_breach_never_rolls_back_or_parks() {
+        use AnalysisVerdict::{Breach, Healthy};
+        let base = rolling_state();
+        let mut persisted = RollbackState::default();
+        for (verdict, now_ms) in [(Breach, 1_000), (Healthy, 2_000), (Breach, 3_000)] {
+            let a = analysed_tick(&base, 2, verdict, now_ms, &mut persisted);
+            assert!(rollbacks(&a).is_empty(), "{a:?}");
+            assert_eq!(created(&a).len(), 1, "rollout advances: {a:?}");
+        }
+    }
+
+    #[test]
+    fn insufficient_data_pauses_without_rollback_or_progress() {
+        use AnalysisVerdict::{Breach, InsufficientData};
+        let base = rolling_state();
+        let mut persisted = RollbackState::default();
+        // Pause: no rollback action, and no create/delete claiming the
+        // rollout progressed on no data.
+        for now_ms in [1_000, 2_000] {
+            let a = analysed_tick(&base, 2, InsufficientData, now_ms, &mut persisted);
+            assert!(a.is_empty(), "paused tick must park, got {a:?}");
+        }
+        // Pauses neither advance nor clear the breach count: two breaches
+        // around a pause still do not roll back, the third does.
+        let a = analysed_tick(&base, 2, Breach, 3_000, &mut persisted);
+        assert!(rollbacks(&a).is_empty());
+        let a = analysed_tick(&base, 2, InsufficientData, 4_000, &mut persisted);
+        assert!(a.is_empty(), "{a:?}");
+        let a = analysed_tick(&base, 2, Breach, 5_000, &mut persisted);
+        assert!(rollbacks(&a).is_empty(), "only two breaches so far: {a:?}");
+        let a = analysed_tick(&base, 2, Breach, 6_000, &mut persisted);
+        assert_eq!(rollbacks(&a).len(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn steady_state_never_rolls_back_regardless_of_verdicts() {
+        use AnalysisVerdict::Breach;
+        // No outdated Pods: not a rollout, so breaches accumulate nothing
+        // and no rollback is emitted however often they repeat.
+        let base = state(
+            vec![deployment("web", 1)],
+            vec![running("web-0", "web", "n1")],
+        );
+        let mut persisted = RollbackState::default();
+        for now_ms in [1_000, 2_000, 3_000, 4_000] {
+            let a = analysed_tick(&base, 2, Breach, now_ms, &mut persisted);
+            assert!(a.is_empty(), "steady state is a no-op, got {a:?}");
+        }
+        assert!(persisted.breach_times_ms.is_empty());
+        assert!(!persisted.rollback_decided);
+    }
+
+    #[test]
+    fn decided_rollback_without_previous_template_parks_until_one_is_supplied() {
+        use AnalysisVerdict::Breach;
+        let base = rolling_state();
+        let mut persisted = RollbackState::default();
+        // Caller cannot name the target yet: the decision still parks the
+        // rollout but emits nothing and does not consume the emission.
+        for now_ms in [1_000, 2_000, 3_000, 4_000] {
+            let mut s = base.clone();
+            s.now_ms = now_ms;
+            s.leases.insert("n1".into(), now_ms);
+            let mut input = analysis_input(2, Breach, persisted.clone());
+            input.previous_template = None;
+            input.previous_revision = None;
+            s.analysis.insert("web".into(), input);
+            let (actions, next) = reconcile_with_analysis(&s);
+            persisted = next["web"].clone();
+            let a: Vec<_> = actions
+                .into_iter()
+                .filter(|x| !matches!(x, Action::UpdateDeploymentStatus { .. }))
+                .collect();
+            if now_ms >= 3_000 {
+                assert!(a.is_empty(), "decided but targetless: park, got {a:?}");
+            }
+        }
+        assert!(persisted.rollback_decided);
+        assert!(!persisted.rollback_action_emitted);
+        // Once the template is supplied, the one rollback action fires.
+        let a = analysed_tick(&base, 2, Breach, 5_000, &mut persisted);
+        assert_eq!(rollbacks(&a).len(), 1, "{a:?}");
+        let a = analysed_tick(&base, 2, Breach, 6_000, &mut persisted);
+        assert!(a.is_empty(), "{a:?}");
+    }
+
+    #[test]
+    fn analysis_state_for_absent_deployment_is_preserved() {
+        let mut s = state(vec![], vec![]);
+        let kept = RollbackState {
+            revision: Some(2),
+            breach_times_ms: vec![1_000],
+            rollback_decided: false,
+            rollback_action_emitted: false,
+        };
+        s.analysis.insert(
+            "web".into(),
+            analysis_input(2, AnalysisVerdict::Breach, kept.clone()),
+        );
+        let (_, next) = reconcile_with_analysis(&s);
+        assert_eq!(next["web"], kept);
+    }
+
     struct Rng(u64);
     impl Rng {
         fn below(&mut self, n: u64) -> u64 {
@@ -2292,6 +2629,11 @@ mod tests {
                     let d = s.deployments.iter_mut().find(|d| &d.metadata.name == name);
                     let d = d.expect("updated deployment exists");
                     d.status = status.clone();
+                }
+                Action::RollbackDeployment { name, template, .. } => {
+                    let d = s.deployments.iter_mut().find(|d| &d.metadata.name == name);
+                    let d = d.expect("rolled-back deployment exists");
+                    d.spec.template = template.clone();
                 }
             }
         }
