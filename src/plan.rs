@@ -9,7 +9,7 @@
 
 use crate::reconcile::{reconcile_with_analysis, Action, State};
 use fleetr_api::types::{Deployment, Node, Pod, PodPhase};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Objects a change would create or replace, matched by name within a kind.
 /// An existing object keeps its status: apply writes metadata and spec only.
@@ -30,7 +30,9 @@ pub struct Move {
     pub to: Option<String>,
 }
 
-/// Result of a dry run. Lists are sorted by Pod name.
+/// Result of a dry run. Lists are sorted by Pod name. A name may appear in
+/// both `created` and `deleted` when a replacement Pod reuses the name an
+/// original Pod freed during a rollout.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     /// New Pods and the Node they would be bound to (`None`: unschedulable).
@@ -123,6 +125,24 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
         );
     }
 
+    // Track Pod identity through the passes, not just final names: a
+    // replacement that reuses a freed <deployment>-<n> name is both a
+    // deletion (of the original) and a creation, which a by-name diff of
+    // before/after would hide. Names are unique at any moment, so each
+    // live name is either an original Pod or a newly created one.
+    let mut alive_original: BTreeSet<String> = current
+        .pods
+        .iter()
+        .map(|p| p.metadata.name.clone())
+        .collect();
+    let mut created_alive: BTreeSet<String> = proposed
+        .pods
+        .iter()
+        .map(|p| p.metadata.name.clone())
+        .filter(|n| !alive_original.contains(n))
+        .collect();
+    let mut deleted_original: Vec<Pod> = Vec::new();
+
     let mut out = Plan::default();
     // Replacement Pods created during a rollout. Dry run assumes they start and
     // turn Ready as soon as they are bound, so later rollout steps show up in
@@ -154,11 +174,25 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
                             .for_each(|n| n.status.ready = false);
                         out.nodes_not_ready.push(node);
                     }
-                    Action::DeletePod { name } => s.pods.retain(|p| p.metadata.name != name),
+                    Action::DeletePod { name } => {
+                        if alive_original.remove(&name) {
+                            if let Some(p) = s.pods.iter().find(|p| p.metadata.name == name) {
+                                deleted_original.push(p.clone());
+                            }
+                        } else {
+                            // A Pod created during the plan and deleted again
+                            // never net-existed; drop it from created. If it
+                            // reused an original's name, that deletion is
+                            // already recorded above.
+                            created_alive.remove(&name);
+                        }
+                        s.pods.retain(|p| p.metadata.name != name)
+                    }
                     Action::CreatePod(p) => {
                         if s.owner(&p).is_some_and(|d| s.rolling_out(d)) {
                             replacements.push(p.metadata.name.clone());
                         }
+                        created_alive.insert(p.metadata.name.clone());
                         s.pods.push(p)
                     }
                     Action::UpdateDeploymentStatus { name, status } => s
@@ -198,24 +232,26 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
         .iter()
         .map(|p| (p.metadata.name.as_str(), p))
         .collect();
-    for (name, p) in &after {
-        match before.get(name) {
-            None => out
-                .created
-                .push((name.to_string(), p.spec.node_name.clone())),
-            Some(old) if old.spec.node_name != p.spec.node_name => {
-                if let Some(n) = &p.spec.node_name {
-                    out.bound.push((name.to_string(), n.clone()));
-                }
-            }
-            Some(_) => {}
+    for name in &created_alive {
+        if let Some(p) = after.get(name.as_str()) {
+            out.created.push((name.clone(), p.spec.node_name.clone()));
         }
     }
-    let gone: Vec<&Pod> = before
-        .iter()
-        .filter(|(n, _)| !after.contains_key(*n))
-        .map(|(_, p)| *p)
-        .collect();
+    for (name, p) in &after {
+        // Only a surviving original can be (re)bound; a replacement reusing
+        // its name is reported under created, not bound.
+        if alive_original.contains(*name) {
+            if let Some(old) = before.get(name) {
+                if old.spec.node_name != p.spec.node_name {
+                    if let Some(n) = &p.spec.node_name {
+                        out.bound.push((name.to_string(), n.clone()));
+                    }
+                }
+            }
+        }
+    }
+    deleted_original.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let gone: Vec<&Pod> = deleted_original.iter().collect();
     out.deleted = gone.iter().map(|p| p.metadata.name.clone()).collect();
 
     // Pair each Deployment's deleted bound Pods with its new Pods, in name order.
@@ -493,6 +529,40 @@ mod tests {
         assert!(p.created.iter().all(|(_, n)| n.is_some()), "{p:?}");
         assert_eq!(p.deleted, ["web-0", "web-1"]);
         assert!(p.converged);
+    }
+
+    #[test]
+    fn rollout_reports_replacements_that_reuse_freed_pod_names() {
+        // Realistic <deployment>-<n> names: a replacement reuses a name an
+        // old Pod freed, so a by-name diff would hide that replacement.
+        let mut s = cluster();
+        s.deployments = vec![deployment("web", 3)];
+        s.pods = (0..3)
+            .map(|i| running(&format!("web-{i}"), "web", "n1"))
+            .collect();
+        s.nodes = vec![node("n1", 100_000)];
+        s.leases = [("n1".into(), 100)].into();
+        let mut d = deployment("web", 3);
+        d.spec.template.spec.containers[0].image = "oci:v2".into();
+        let p = plan(
+            &s,
+            &Proposed {
+                deployments: vec![d],
+                ..Default::default()
+            },
+        );
+        assert!(p.converged, "{p:?}");
+        assert_eq!(p.deleted, ["web-0", "web-1", "web-2"], "{p:?}");
+        assert_eq!(p.created.len(), 3, "{p:?}");
+        assert!(p.created.iter().all(|(_, n)| n.is_some()), "{p:?}");
+        // The reused name is both a deletion and a creation, and every
+        // replacement is paired in rescheduled.
+        assert!(
+            p.created.iter().any(|(n, _)| n == "web-2"),
+            "reused name missing from created: {p:?}"
+        );
+        assert_eq!(p.rescheduled.len(), 3, "{p:?}");
+        assert!(p.bound.is_empty(), "{p:?}");
     }
 
     #[test]
