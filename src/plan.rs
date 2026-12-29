@@ -45,7 +45,8 @@ pub struct Plan {
     /// Deployments whose rollout analysis would roll them back to the
     /// previous template (reconcile rule 9).
     pub rolled_back: Vec<String>,
-    /// False when the passes did not settle within [`MAX_PASSES`].
+    /// False when the passes did not settle within the input-sized bound
+    /// (see `max_passes`).
     pub converged: bool,
 }
 
@@ -63,8 +64,30 @@ impl Plan {
     }
 }
 
-/// Upper bound on reconcile + schedule passes; a healthy plan settles in 2-3.
-pub const MAX_PASSES: usize = 16;
+/// Upper bound on reconcile + schedule passes, derived from the input size.
+///
+/// Planning iterates until a pass is quiet (no actions, no binds); this cap
+/// only stops a pathological plan that never settles, which then reports
+/// `converged = false`. A rolling update replaces one Pod per few passes
+/// (create the surge Pod, bind it, delete an old Pod), and a scale-up binds
+/// every new Pod in one pass, so a bound linear in the object count — Pods
+/// present plus replicas desired, Deployments and Nodes — with a small
+/// constant for the fixed steps (lease expiry, status writes, the final
+/// quiet pass) is comfortably above what a healthy plan needs at any size.
+fn max_passes(s: &State) -> usize {
+    let desired: usize = s
+        .deployments
+        .iter()
+        .map(|d| d.spec.replicas.max(0) as usize)
+        .fold(0usize, usize::saturating_add);
+    let objects = s
+        .pods
+        .len()
+        .saturating_add(desired)
+        .saturating_add(s.deployments.len())
+        .saturating_add(s.nodes.len());
+    16usize.saturating_add(objects.saturating_mul(4))
+}
 
 pub fn plan(current: &State, proposed: &Proposed) -> Plan {
     let mut s = current.clone();
@@ -104,11 +127,8 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
     // Replacement Pods created during a rollout. Dry run assumes they start and
     // turn Ready as soon as they are bound, so later rollout steps show up in
     // the plan instead of parking after the first surge Pod.
-    // shortcut: with MAX_PASSES = 16 a rollout of more than about 6 replicas does
-    // not finish planning (converged = false); raise it or iterate until quiet
-    // when larger Deployments are planned.
     let mut replacements: Vec<String> = Vec::new();
-    for _ in 0..MAX_PASSES {
+    for _ in 0..max_passes(&s) {
         // Persist the analysis states across passes, as a real caller
         // must, so a decided rollback is emitted exactly once.
         let (actions, next_analysis) = reconcile_with_analysis(&s);
@@ -473,6 +493,63 @@ mod tests {
         assert!(p.created.iter().all(|(_, n)| n.is_some()), "{p:?}");
         assert_eq!(p.deleted, ["web-0", "web-1"]);
         assert!(p.converged);
+    }
+
+    #[test]
+    fn large_rollout_plans_to_convergence() {
+        // 20 replicas: one surge Pod at a time needs far more passes than
+        // the old fixed cap of 16 allowed.
+        let s = State {
+            deployments: vec![deployment("web", 20)],
+            // Old Pods get non-web-* names: replacements reuse freed
+            // web-<n> names, which the by-name plan diff would hide.
+            pods: (0..20)
+                .map(|i| running(&format!("old-{i}"), "web", "n1"))
+                .collect(),
+            nodes: vec![node("n1", 100_000)],
+            leases: [("n1".into(), 100)].into(),
+            ..cluster()
+        };
+        let mut d = deployment("web", 20);
+        d.spec.template.spec.containers[0].image = "oci:v2".into();
+        let p = plan(
+            &s,
+            &Proposed {
+                deployments: vec![d],
+                ..Default::default()
+            },
+        );
+        assert!(p.converged, "{p:?}");
+        assert_eq!(p.created.len(), 20, "{p:?}");
+        assert!(p.created.iter().all(|(_, n)| n.is_some()), "{p:?}");
+        assert_eq!(p.deleted.len(), 20, "{p:?}");
+    }
+
+    #[test]
+    fn small_rollout_emits_each_action_once() {
+        let mut s = cluster();
+        s.deployments = vec![deployment("web", 3)];
+        s.pods = (0..3)
+            .map(|i| running(&format!("old-{i}"), "web", "n1"))
+            .collect();
+        let mut d = deployment("web", 3);
+        d.spec.template.spec.containers[0].image = "oci:v2".into();
+        let p = plan(
+            &s,
+            &Proposed {
+                deployments: vec![d],
+                ..Default::default()
+            },
+        );
+        assert!(p.converged, "{p:?}");
+        // Exactly one replacement and one deletion per old Pod, no repeats
+        // from the extra passes.
+        let mut created: Vec<&str> = p.created.iter().map(|(n, _)| n.as_str()).collect();
+        created.sort_unstable();
+        created.dedup();
+        assert_eq!(created.len(), 3, "{p:?}");
+        assert_eq!(p.deleted, ["old-0", "old-1", "old-2"], "{p:?}");
+        assert!(p.rolled_back.is_empty(), "{p:?}");
     }
 
     #[test]
