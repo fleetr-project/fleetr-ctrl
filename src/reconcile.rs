@@ -655,13 +655,20 @@ impl State {
     }
 
     /// A Volume is Ready when it exists, its replica chain `spec.nodes` is set
-    /// with exactly `spec.replicas` entries, and every Node in the chain is live.
-    // shortcut: Volume has no status field yet, so readiness is derived from the
-    // chain and Node liveness only; it cannot tell whether replicas are in sync.
-    // Replace this with the volume status once fleetr-api/fleetr-volume define one.
+    /// with exactly `spec.replicas` entries, every Node in the chain is live,
+    /// and the volume controller's reported status (`VolumeStatus`, fleetr-api#117)
+    /// says the replicas are in sync (`status.ready`). The chain/liveness half
+    /// is re-checked rather than trusting `status.ready` alone: the status may
+    /// lag the snapshot, so a chain Node that has since died still blocks.
+    // shortcut: a Volume with no reported replicas (`status.replicas` empty --
+    // stored before fleetr-api#117, or not yet reported) falls back to the
+    // chain/liveness checks only, because no volume controller writes Volume
+    // status yet and gating on it would park dependents forever. Remove the
+    // fallback once the volume controller reports status for every Volume.
     fn volume_ready(&self, name: &str) -> bool {
         self.volumes.iter().any(|v| {
             v.metadata.name == name
+                && (v.status.ready || v.status.replicas.is_empty())
                 && v.spec.nodes.as_ref().is_some_and(|chain| {
                     // Defensive: fleetr-api validation already requires replicas >= 1.
                     !chain.is_empty()
@@ -797,8 +804,9 @@ mod tests {
     use super::*;
     use fleetr_api::types::{
         AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, IngressRule,
-        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol, ScaleToZero,
-        ServicePort, ServiceSpec, ServiceStatus, VolumeClaimSpec, VolumeSpec,
+        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol,
+        ReplicaSyncState, ScaleToZero, ServicePort, ServiceSpec, ServiceStatus, VolumeClaimSpec,
+        VolumeReplicaStatus, VolumeSpec, VolumeStatus,
     };
 
     const TTL: u64 = 10;
@@ -1198,6 +1206,8 @@ mod tests {
                 access_mode: AccessMode::ReadWriteOnce,
                 nodes: chain.map(|c| c.iter().map(|n| n.to_string()).collect()),
             },
+            // Pre-status Volume: no replicas reported yet.
+            status: VolumeStatus::default(),
         }
     }
 
@@ -1250,6 +1260,50 @@ mod tests {
         s.volumes.push(volume("data", 1, Some(&["n1"])));
         s.now_ms = 100 + TTL;
         assert_eq!(created(&reconcile(&s)), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn depends_on_volume_gates_on_reported_replica_sync() {
+        let starts = |v: Volume| {
+            let mut s = volume_state(Kind::Volume, "data");
+            s.volumes.push(v);
+            !created(&reconcile(&s)).is_empty()
+        };
+        let reported = |ready: bool, chain: &[&str]| {
+            let mut v = volume("data", chain.len() as u64, Some(chain));
+            v.status = VolumeStatus {
+                ready,
+                replicas: chain
+                    .iter()
+                    .map(|n| VolumeReplicaStatus {
+                        node: n.to_string(),
+                        state: if ready {
+                            ReplicaSyncState::InSync
+                        } else {
+                            ReplicaSyncState::CatchingUp
+                        },
+                        generation: 0,
+                        corrupt_extents: 0,
+                    })
+                    .collect(),
+            };
+            v
+        };
+        // Chain complete and every Node live, but replicas still catching up:
+        // not Ready (the old chain/liveness-only gate started the dependent).
+        assert!(!starts(reported(false, &["n1"])), "replicas not in sync");
+        // Reported in sync on a live chain: Ready.
+        assert!(starts(reported(true, &["n1"])));
+        // status.ready does not override a dead chain Node (n2 has no lease):
+        // the status may lag the snapshot.
+        assert!(
+            !starts(reported(true, &["n1", "n2"])),
+            "ready status, dead chain node"
+        );
+        // Pre-status fallback: nothing reported yet (empty replicas,
+        // ready=false) still gates on chain/liveness only, so dependents of a
+        // Volume no controller has reported on are not parked forever.
+        assert!(starts(volume("data", 1, Some(&["n1"]))), "pre-status");
     }
 
     #[test]

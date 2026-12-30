@@ -301,6 +301,7 @@ mod tests {
                 access_mode: AccessMode::ReadWriteOnce,
                 nodes: None,
             },
+            status: Default::default(),
         }
     }
 
