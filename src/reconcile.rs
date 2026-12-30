@@ -58,7 +58,10 @@
 //!    never judged stale). A
 //!    stale Pod never counts toward replicas, readiness or `dependsOn`. A Pod
 //!    with no recorded owner (legacy, or made by hand) is still matched to a
-//!    Deployment by selector and name while one exists, and never collected.
+//!    Deployment by selector and name while one exists, and never collected;
+//!    a legacy Pod whose generated name matches two Deployments equally
+//!    strongly (both truncated to the same prefix) is matched to neither,
+//!    so neither adopts, counts, or deletes it.
 //!    These deletes come after the Node marks and before every Deployment's
 //!    actions, ordered by Pod name.
 //! 7. A Deployment's `status` mirrors what is observed *now*: `replicas` is the
@@ -559,15 +562,21 @@ impl State {
     /// incarnation (see [`State::is_garbage`]), or when the owner is not a Deployment.
     /// Without a recorded owner (legacy or hand-made Pods), among Deployments whose
     /// selector matches, the one whose generated-name prefix (`<deployment>-<i>`)
-    /// the Pod carries, else the first by name.
-    // shortcut: legacy inference (no owner reference) can still let two overlapping
-    // Deployments whose names share the first 61+ chars (prefix truncated in
-    // next_pod_name) fight over a legacy Pod; Pods created now carry an owner.
+    /// the Pod carries, else the first by name. An exact generated-name match
+    /// (the Pod name carries the whole Deployment name) beats a truncated-prefix
+    /// match (the Deployment name was cut to fit the 63-char Pod name, see
+    /// [`next_pod_name`]). If two or more distinct Deployments match at the
+    /// strongest generated-name strength -- for example two names sharing the
+    /// first 61+ chars, both truncated to the same prefix -- the Pod is
+    /// ambiguous and has no owner: neither Deployment adopts, counts, or
+    /// deletes it as its own. Pods created now carry an owner reference and
+    /// are unaffected.
     pub(crate) fn owner(&self, p: &Pod) -> Option<&Deployment> {
         if let Some(o) = &p.metadata.owner {
             return self.live_owner(o);
         }
-        self.deployments
+        let matching: Vec<&Deployment> = self
+            .deployments
             .iter()
             .filter(|d| {
                 !d.spec.selector.is_empty()
@@ -576,12 +585,27 @@ impl State {
                         .iter()
                         .all(|(k, v)| p.metadata.labels.get(k) == Some(v))
             })
-            .min_by_key(|d| {
-                (
-                    !is_generated_name(&d.metadata.name, &p.metadata.name),
-                    &d.metadata.name,
-                )
-            })
+            .collect();
+        // Generated-name matches decide before the selector-only fallback,
+        // strongest first; a tie at the strongest strength is ambiguous.
+        let generated: Vec<(&Deployment, GeneratedName)> = matching
+            .iter()
+            .filter_map(|d| generated_name(&d.metadata.name, &p.metadata.name).map(|s| (*d, s)))
+            .collect();
+        if let Some(strongest) = generated.iter().map(|(_, s)| *s).max() {
+            let mut winners = generated
+                .iter()
+                .filter(|(_, s)| *s == strongest)
+                .map(|(d, _)| *d);
+            let winner = winners.next().expect("strongest came from a match");
+            // A second distinct Deployment at the same strength makes the
+            // Pod ambiguous; duplicate entries for one name do not.
+            if winners.any(|d| d.metadata.name != winner.metadata.name) {
+                return None;
+            }
+            return Some(winner);
+        }
+        matching.into_iter().min_by_key(|d| &d.metadata.name)
     }
 
     /// The Deployment `o` refers to, if it exists and `o` is of its current incarnation.
@@ -774,14 +798,35 @@ fn pod_matches_template(p: &Pod, d: &Deployment) -> bool {
     p.metadata.labels == d.spec.template.labels && spec == want
 }
 
+/// How strongly `pod`'s name points at `deployment` as its generator.
+/// `Exact` (the whole Deployment name is the prefix) beats `Truncated`
+/// (only a cut-down prefix fits the 63-char Pod name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GeneratedName {
+    Truncated,
+    Exact,
+}
+
+/// `pod` has the shape [`next_pod_name`] gives `deployment`'s Pods, and
+/// at what strength (see [`GeneratedName`]).
+fn generated_name(deployment: &str, pod: &str) -> Option<GeneratedName> {
+    let (prefix, i) = pod.rsplit_once('-')?;
+    if i.is_empty() || !i.bytes().all(|b| b.is_ascii_digit()) || !deployment.starts_with(prefix) {
+        return None;
+    }
+    if prefix.len() == deployment.len() {
+        Some(GeneratedName::Exact)
+    } else if pod.len() == 63 {
+        Some(GeneratedName::Truncated)
+    } else {
+        None
+    }
+}
+
 /// `pod` has the shape [`next_pod_name`] gives `deployment`'s Pods.
+#[cfg(test)]
 fn is_generated_name(deployment: &str, pod: &str) -> bool {
-    pod.rsplit_once('-').is_some_and(|(prefix, i)| {
-        !i.is_empty()
-            && i.bytes().all(|b| b.is_ascii_digit())
-            && deployment.starts_with(prefix)
-            && (prefix.len() == deployment.len() || pod.len() == 63)
-    })
+    generated_name(deployment, pod).is_some()
 }
 
 /// `<deployment>-<i>` with the smallest unused `i`, truncating the prefix so
@@ -2428,6 +2473,83 @@ mod tests {
     #[test]
     fn legacy_pod_of_a_missing_deployment_is_not_collected() {
         let s = state(vec![], vec![running("x-0", "x", "n1")]);
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    /// A Deployment with a long name, selecting `tier=web` like its
+    /// overlapping peers, so only the generated Pod name can tell them apart.
+    fn long_named(name: &str) -> Deployment {
+        let mut d = deployment(name, 1);
+        d.spec.selector = labels(&[("tier", "web")]);
+        d.spec.template.labels = labels(&[("tier", "web")]);
+        d
+    }
+
+    fn legacy_tier_pod(name: &str) -> Pod {
+        let mut p = running(name, "unused", "n1");
+        p.metadata.labels = labels(&[("tier", "web")]);
+        p
+    }
+
+    #[test]
+    fn ambiguous_truncated_legacy_pod_is_owned_by_neither_deployment() {
+        // Both names share the first 61 chars, so next_pod_name truncates
+        // both to the same 61-char prefix and the legacy Pod `<prefix>-0`
+        // matches both equally. Neither may adopt, count, or delete it:
+        // each creates its own Pod instead.
+        let prefix = "a".repeat(61);
+        let mut alpha = long_named(&format!("{prefix}-alpha"));
+        let mut beta = long_named(&format!("{prefix}-beta"));
+        // Recorded as owning one Pod each, so the status write shows the
+        // observed count dropping to zero for both.
+        for d in [&mut alpha, &mut beta] {
+            d.status.replicas = 1;
+            d.status.ready_replicas = 1;
+        }
+        let legacy = legacy_tier_pod(&format!("{prefix}-0"));
+        let s = state(vec![alpha, beta], vec![legacy]);
+        assert!(s.owner(&s.pods[0]).is_none());
+        let a = reconcile(&s);
+        assert!(deleted(&a).is_empty(), "{a:?}");
+        assert_eq!(created(&a).len(), 2, "{a:?}");
+        // Not counted by either Deployment either.
+        let counted: Vec<u64> = a
+            .iter()
+            .filter_map(|act| match act {
+                Action::UpdateDeploymentStatus { status, .. } => Some(status.replicas),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counted, [0, 0], "{a:?}");
+    }
+
+    #[test]
+    fn exact_generated_name_beats_a_truncated_match_for_a_legacy_pod() {
+        // The Pod carries the exact Deployment's whole 61-char name, while
+        // the longer Deployment only matches by its truncated prefix.
+        let prefix = "a".repeat(61);
+        let exact = long_named(&prefix);
+        let truncated = long_named(&format!("{prefix}-beta"));
+        let legacy = legacy_tier_pod(&format!("{prefix}-0"));
+        // Truncated candidate first: list order must not decide.
+        let s = state(vec![truncated, exact], vec![legacy]);
+        assert_eq!(s.owner(&s.pods[0]).unwrap().metadata.name, prefix);
+        let a = reconcile_pods(&s);
+        assert!(deleted(&a).is_empty(), "{a:?}");
+        // The exact Deployment counts the Pod; only the other creates one.
+        assert_eq!(created(&a).len(), 1, "{a:?}");
+    }
+
+    #[test]
+    fn single_truncated_match_still_adopts_a_legacy_pod() {
+        let prefix = "a".repeat(61);
+        let only = long_named(&format!("{prefix}-alpha"));
+        let legacy = legacy_tier_pod(&format!("{prefix}-0"));
+        let s = state(vec![only], vec![legacy]);
+        assert_eq!(
+            s.owner(&s.pods[0]).unwrap().metadata.name,
+            format!("{prefix}-alpha")
+        );
         assert_eq!(reconcile_pods(&s), []);
     }
 
