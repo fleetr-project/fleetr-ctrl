@@ -95,6 +95,23 @@
 //!    [`reconcile_with_analysis`] and persist the returned
 //!    `RollbackState`s, or the exactly-once guarantee does not survive
 //!    across ticks.
+//! 10. Transient surplus under deletion churn is accepted behaviour
+//!     (fleetr-ctrl#56, option (b)). Created Pod names are deterministic
+//!     (`<deployment>-<smallest unused index>`), and the API has no
+//!     create precondition, so a controller working from a stale
+//!     snapshot taken after a failed Pod was deleted but before its
+//!     replacement landed can propose the freed name again; that delayed
+//!     create then lands as one live Pod above `replicas`. The surplus
+//!     is bounded by the number of Pods deleted in the churn window
+//!     (one in the sim test, `tests/sim.rs`, which asserts the
+//!     `replicas + 1` bound after every step with a one-shot Failed
+//!     injection and exact convergence to `replicas` after healing),
+//!     and the next pass deletes it through rule 3. A strict `replicas`
+//!     bound would need a create precondition (for example an expected
+//!     owner resourceVersion or a live-count guard) in fleetr-api /
+//!     fleetr-store, outside this crate; until that exists, callers
+//!     must not assume live Pods never exceed `replicas` while Pods
+//!     are being deleted and replaced.
 
 use crate::rollback::{
     decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
