@@ -17,12 +17,26 @@
 //! admits each name once.
 //!
 //! Bound asserted after every simulator step: live Pods owned by the
-//! Deployment never exceed `replicas` (3). The template never changes in
-//! this test, so no Pod is ever outdated and the rolling-update surge of
-//! one (reconcile rule 5) never applies; outside a rollout `reconcile`
-//! creates only up to `replicas` live Pods in its snapshot, and the
-//! deterministic names plus name-unique create stop two controllers (or
-//! one controller's duplicated actions) from landing more than that.
+//! Deployment never exceed `replicas + 1` (4), and exactly `replicas`
+//! after healing. The template never changes in this test, so no Pod is
+//! ever outdated and the rolling-update surge of one (reconcile rule 5)
+//! never applies; outside a rollout `reconcile` creates only up to
+//! `replicas` live Pods in its snapshot, and the deterministic names
+//! plus name-unique create stop two controllers (or one controller's
+//! duplicated actions) from landing more than that. The `+ 1` is the
+//! accepted transient surplus under deletion churn (fleetr-ctrl#56,
+//! option (b)): the agent reports `web-1` Failed once, the failed Pod
+//! is deleted and replaced (`web-3`), and a stale controller snapshot
+//! taken after the deletion but before the replacement proposes the
+//! freed name `web-1` again; that delayed create can land as a fourth
+//! live Pod. There is no create precondition in the API to reject it
+//! (adding one is fleetr-api/fleetr-store work, outside this crate),
+//! so the surplus is documented as accepted behaviour in the reconcile
+//! docs: it is bounded by the one failed Pod, the next reconcile pass
+//! deletes it (rule 3), and the Deployment converges to exactly
+//! `replicas`. The test asserts the surplus really occurs in some seed
+//! (maximum live count reaches `replicas + 1`), so the bound is not
+//! vacuous, and that the Failed injection lands exactly once per seed.
 //! The generated name is also the replica identity the reconciler
 //! assigns, so the checker additionally asserts no two live Pods share a
 //! name or a uid. A dead Pod awaiting deletion is not live and does not
@@ -32,13 +46,10 @@
 //! actor restarts, and the Deployment must converge to exactly
 //! `replicas` live, Running, Ready Pods with a matching status.
 //!
-//! Scope note: no Pod is deleted in this scenario, so created names are
-//! always drawn from `web-0..web-2` and the bound above is exact. With
-//! deletion churn a stale create can reuse a freed name after its
-//! replacement has landed and transiently exceed `replicas` (the surplus
-//! is deleted by the next pass); that needs a create precondition or the
-//! leader-only assumption the real controller runs under, and is left as
-//! an open finding in the PR rather than modelled away here.
+//! Scope note: exactly one Pod fails in this scenario, so the surplus
+//! above is at most one. Repeated failures could each free a name a
+//! stale create reuses; bounding that stricter case is the create
+//! precondition discussed in the reconcile docs, not modelled here.
 //!
 //! The test can fail: with the store's name-uniqueness removed
 //! (`unique_names: false`, a create that blindly inserts a second Pod
@@ -74,6 +85,8 @@ enum Msg {
     Apply(Action),
     /// Agent -> store: this Pod incarnation is Running and Ready.
     ReportReady { name: String, uid: String },
+    /// Agent -> store: this Pod incarnation Failed (one-shot injection).
+    ReportFailed { name: String, uid: String },
 }
 
 /// Fake API store: the only durable actor. `unique_names` is the
@@ -87,6 +100,7 @@ struct Store {
     unique_names: bool,
     create_successes: u64,
     create_conflicts: u64,
+    failed_reports: u64,
 }
 
 impl Store {
@@ -157,6 +171,9 @@ impl Store {
         if matches!(pod.status.phase, PodPhase::Failed | PodPhase::Succeeded) {
             return;
         }
+        if phase == PodPhase::Failed {
+            self.failed_reports += 1;
+        }
         pod.status.phase = phase;
         pod.status.ready = ready;
         let revision = self.revision + 1;
@@ -176,8 +193,18 @@ struct Controller {
 
 /// The agent: reports every Pending Pod Running/Ready, level-triggered
 /// (re-sent until the snapshot shows it landed, so a dropped report is
-/// retried).
-struct Agent;
+/// retried). It also injects exactly one failure: once `web-0..web-2`
+/// are all Running, it reports that incarnation of `web-1` Failed,
+/// re-sent until a snapshot shows the failure landed (the target uid
+/// Failed, replaced under the same name, or superseded by `web-3`).
+/// The uid pin means a same-name surplus Pod is never failed again.
+/// This state is the harness's fault schedule, not agent memory, so
+/// `recover` preserves it across crashes and the heal-phase restart:
+/// the injection is one-shot per seed however often the agent restarts.
+struct Agent {
+    fail_target_uid: Option<String>,
+    fail_done: bool,
+}
 
 enum Actor {
     Store(Box<Store>),
@@ -210,6 +237,10 @@ impl SimNode for Member {
                 }
                 Msg::ReportReady { name, uid } => {
                     store.report(&name, &uid, PodPhase::Running, true);
+                    Vec::new()
+                }
+                Msg::ReportFailed { name, uid } => {
+                    store.report(&name, &uid, PodPhase::Failed, false);
                     Vec::new()
                 }
                 Msg::Snapshot { .. } => Vec::new(),
@@ -262,24 +293,75 @@ impl SimNode for Member {
                     .collect()
             }
             (
-                Actor::Agent(_),
+                Actor::Agent(agent),
                 Input::Message {
                     msg: Msg::Snapshot { pods, .. },
                     ..
                 },
-            ) => pods
-                .iter()
-                .filter(|p| p.status.phase == PodPhase::Pending)
-                .map(|p| {
-                    (
-                        STORE,
-                        Msg::ReportReady {
-                            name: p.metadata.name.clone(),
-                            uid: p.metadata.uid.clone(),
-                        },
-                    )
-                })
-                .collect(),
+            ) => {
+                let mut out: Vec<(NodeId, Msg)> = pods
+                    .iter()
+                    .filter(|p| p.status.phase == PodPhase::Pending)
+                    .map(|p| {
+                        (
+                            STORE,
+                            Msg::ReportReady {
+                                name: p.metadata.name.clone(),
+                                uid: p.metadata.uid.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                if !agent.fail_done {
+                    match &agent.fail_target_uid {
+                        Some(uid) => {
+                            let landed = pods.iter().any(|p| {
+                                (p.metadata.uid == *uid && p.status.phase == PodPhase::Failed)
+                                    || (p.metadata.name == "web-1" && p.metadata.uid != *uid)
+                                    || p.metadata.name == "web-3"
+                            });
+                            if landed {
+                                agent.fail_done = true;
+                            } else if pods.iter().any(|p| {
+                                p.metadata.uid == *uid && p.status.phase == PodPhase::Running
+                            }) {
+                                out.push((
+                                    STORE,
+                                    Msg::ReportFailed {
+                                        name: "web-1".into(),
+                                        uid: uid.clone(),
+                                    },
+                                ));
+                            }
+                        }
+                        None => {
+                            let all_running = ["web-0", "web-1", "web-2"].iter().all(|name| {
+                                pods.iter().any(|p| {
+                                    p.metadata.name == *name && p.status.phase == PodPhase::Running
+                                })
+                            });
+                            if all_running {
+                                let uid = pods
+                                    .iter()
+                                    .find(|p| p.metadata.name == "web-1")
+                                    .expect("web-1 Running checked above")
+                                    .metadata
+                                    .uid
+                                    .clone();
+                                agent.fail_target_uid = Some(uid.clone());
+                                out.push((
+                                    STORE,
+                                    Msg::ReportFailed {
+                                        name: "web-1".into(),
+                                        uid,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -294,8 +376,11 @@ impl SimNode for Member {
                     offset: controller.offset,
                 }),
             },
-            Actor::Agent(_) => Member {
-                actor: Actor::Agent(Agent),
+            Actor::Agent(agent) => Member {
+                actor: Actor::Agent(Agent {
+                    fail_target_uid: agent.fail_target_uid.clone(),
+                    fail_done: agent.fail_done,
+                }),
             },
         }
     }
@@ -356,6 +441,7 @@ fn cluster() -> Vec<Member> {
         unique_names: true,
         create_successes: 0,
         create_conflicts: 0,
+        failed_reports: 0,
     };
     vec![
         Member {
@@ -368,7 +454,10 @@ fn cluster() -> Vec<Member> {
             actor: Actor::Controller(Controller { offset: 1 }),
         },
         Member {
-            actor: Actor::Agent(Agent),
+            actor: Actor::Agent(Agent {
+                fail_target_uid: None,
+                fail_done: false,
+            }),
         },
     ]
 }
@@ -403,13 +492,20 @@ fn live_pods(store: &Store) -> Vec<&Pod> {
 /// Per-step invariant checker: the bound from the module docs, plus no
 /// two live Pods claiming the same replica identity (generated name) or
 /// uid, and every live Pod owned by the current Deployment incarnation.
+/// Highest live count the per-step checker has seen, across seeds.
+/// The test asserts it reaches `REPLICAS + 1`: the transient surplus
+/// really happens, so the documented bound is exercised, not vacuous.
+static MAX_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn check(sim: &Sim<Member>) -> Result<(), String> {
     let store = store(sim);
     let live = live_pods(store);
-    if live.len() > REPLICAS {
+    MAX_LIVE.fetch_max(live.len(), std::sync::atomic::Ordering::Relaxed);
+    if live.len() > REPLICAS + 1 {
         return Err(format!(
-            "{} live Pods owned by web exceed replicas={REPLICAS}: {:?}",
+            "{} live Pods owned by web exceed replicas+1={}: {:?}",
             live.len(),
+            REPLICAS + 1,
             live.iter().map(|p| &p.metadata.name).collect::<Vec<_>>()
         ));
     }
@@ -441,9 +537,10 @@ fn check(sim: &Sim<Member>) -> Result<(), String> {
 }
 
 #[test]
-fn two_controllers_never_duplicate_pods_under_chaos() {
+fn two_controllers_bound_surplus_under_chaos_and_deletion_churn() {
     let mut total = Stats::default();
     let mut conflicts = 0u64;
+    let mut failed = 0u64;
     for seed in 0..150 {
         let mut sim = Sim::new(cluster(), seed, Faults::CHAOS);
         assert_eq!(sim.ids_with_role("controller").len(), 2, "seed {seed}");
@@ -471,6 +568,7 @@ fn two_controllers_never_duplicate_pods_under_chaos() {
 
         let store = store(&sim);
         conflicts += store.create_conflicts;
+        failed += store.failed_reports;
         let live = live_pods(store);
         assert_eq!(
             live.len(),
@@ -522,5 +620,14 @@ fn two_controllers_never_duplicate_pods_under_chaos() {
     assert!(
         conflicts > 0,
         "no create ever conflicted, so name-uniqueness was never exercised"
+    );
+    assert_eq!(
+        failed, 150,
+        "the one-shot Failed injection landed exactly once per seed"
+    );
+    assert_eq!(
+        MAX_LIVE.load(std::sync::atomic::Ordering::Relaxed),
+        REPLICAS + 1,
+        "the transient surplus (replicas + 1 live Pods) really occurred          in some seed, so the documented bound is not vacuous"
     );
 }
