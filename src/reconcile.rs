@@ -53,7 +53,9 @@
 //!    belongs to that Deployment and to no other, whatever its labels. It is
 //!    deleted, regardless of phase or Node, when the Deployment no longer exists
 //!    (orphan) or when it is a previous same-name incarnation (stale: its
-//!    incarnation is older than [`State::created_revs`] for the Deployment). A
+//!    incarnation is older than the Deployment's `metadata.create_revision`;
+//!    a `create_revision` of 0 means unknown, not read from the store, and is
+//!    never judged stale). A
 //!    stale Pod never counts toward replicas, readiness or `dependsOn`. A Pod
 //!    with no recorded owner (legacy, or made by hand) is still matched to a
 //!    Deployment by selector and name while one exists, and never collected.
@@ -117,15 +119,6 @@ pub struct State {
     pub now_ms: u64,
     /// A lease renewed at `t` is fresh while `now_ms < t + lease_ttl_ms`.
     pub lease_ttl_ms: u64,
-    /// Deployment name -> the store revision at which the current Deployment of that
-    /// name was created (not its latest `resource_version`, which every status write
-    /// bumps). A Pod whose recorded owner incarnation is older than this belongs to a
-    /// deleted previous Deployment of the same name. The caller fills it, for example
-    /// from the store's create revision. A Deployment missing here is never judged
-    /// stale.
-    // shortcut: fleetr-api has no uid or creation revision in ObjectMeta, so the
-    // caller supplies it; replace this map with a metadata field once one exists.
-    pub created_revs: BTreeMap<String, u64>,
     /// Scale-to-zero activity inputs per Deployment name, aggregated by the
     /// caller from the agents' per-Service reports (docs/scale-to-zero.md
     /// section 2 in fleetr; fleetr#141 produces them). A Deployment missing
@@ -600,8 +593,9 @@ impl State {
             .deployments
             .iter()
             .find(|d| d.metadata.name == o.name)?;
-        let created = self.created_revs.get(&o.name).copied().unwrap_or(0);
-        (o.incarnation >= created).then_some(d)
+        // `create_revision == 0` (unknown, not read from the store) is never
+        // stale: every incarnation is >= 0.
+        (o.incarnation >= d.metadata.create_revision).then_some(d)
     }
 
     /// `p` records a Deployment owner that is gone (orphan) or that is a previous
@@ -903,7 +897,6 @@ mod tests {
             leases: BTreeMap::new(),
             now_ms: 100,
             lease_ttl_ms: TTL,
-            created_revs: BTreeMap::new(),
             activity: BTreeMap::new(),
             analysis: BTreeMap::new(),
         }
@@ -2261,11 +2254,11 @@ mod tests {
         // `web` was recreated at revision 20 (and updated since, now at 25). Its old
         // Pods, created when it was at revision 7, match its selector and name.
         let mut d = deployment("web", 2);
+        d.metadata.create_revision = 20;
         d.metadata.resource_version = 25;
         let old0 = owned_by(running("web-0", "web", "n1"), "web", 7);
         let old1 = owned_by(running("web-1", "web", "n1"), "web", 7);
         let mut s = state(vec![d], vec![old0, old1]);
-        s.created_revs.insert("web".into(), 20);
 
         let a = reconcile_pods(&s);
         assert_eq!(deleted(&a), ["web-0", "web-1"]);
@@ -2290,13 +2283,13 @@ mod tests {
     #[test]
     fn stale_pods_never_satisfy_depends_on() {
         let mut db = deployment("db", 1);
+        db.metadata.create_revision = 20;
         db.metadata.resource_version = 30;
         let web = needs(deployment("web", 1), Kind::Deployment, "db");
-        let mut s = state(
+        let s = state(
             vec![db, web],
             vec![owned_by(running("db-0", "db", "n1"), "db", 3)],
         );
-        s.created_revs.insert("db".into(), 20);
         let a = reconcile_pods(&s);
         // db is not ready (its only Pod is a previous incarnation's), so web waits.
         assert_eq!(created(&a), ["db-1"]);
@@ -2308,12 +2301,28 @@ mod tests {
         // Created at revision 20, bumped to 90 by status/spec writes: Pods stamped
         // with 20 stay current, so a controller's own status writes never trigger GC.
         let mut d = deployment("web", 1);
+        d.metadata.create_revision = 20;
         d.metadata.resource_version = 90;
-        let mut s = state(
+        let s = state(
             vec![d],
             vec![owned_by(running("web-0", "web", "n1"), "web", 20)],
         );
-        s.created_revs.insert("web".into(), 20);
+        assert_eq!(reconcile_pods(&s), []);
+    }
+
+    #[test]
+    fn unknown_create_revision_never_collects_pods() {
+        // `create_revision == 0` means the Deployment was not read from the
+        // store, so its incarnation is unknown: even a Pod stamped with an
+        // incarnation older than the Deployment's latest `resource_version`
+        // is kept and counts, never judged stale.
+        let mut d = deployment("web", 1);
+        assert_eq!(d.metadata.create_revision, 0);
+        d.metadata.resource_version = 25;
+        let s = state(
+            vec![d],
+            vec![owned_by(running("web-0", "web", "n1"), "web", 7)],
+        );
         assert_eq!(reconcile_pods(&s), []);
     }
 
@@ -2352,8 +2361,7 @@ mod tests {
             } else {
                 vec![]
             };
-            let mut s = state(ds, vec![p]);
-            s.created_revs.insert("web".into(), 0);
+            let s = state(ds, vec![p]);
             let a = reconcile_pods(&s);
             assert!(deleted(&a).is_empty(), "exists={deployment_exists}: {a:?}");
             // Not web's Pod although its labels and name match: it is not counted, so
@@ -2734,9 +2742,10 @@ mod tests {
                 s.pods.push(p);
             }
             if r.chance(3) {
-                s.created_revs.insert(name.clone(), 50);
                 // A Deployment's revision is never older than its creation.
-                s.deployments.last_mut().unwrap().metadata.resource_version = 60;
+                let d = s.deployments.last_mut().unwrap();
+                d.metadata.create_revision = 50;
+                d.metadata.resource_version = 60;
                 let mut p = pod(&format!("{name}-91"), name, None, PodPhase::Pending, false);
                 p.metadata.owner = Some(owner_ref(name, 10));
                 s.pods.push(p);

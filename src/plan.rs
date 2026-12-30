@@ -384,7 +384,6 @@ mod tests {
             leases: [("n1".into(), 100), ("n2".into(), 100)].into(),
             now_ms: 100,
             lease_ttl_ms: TTL,
-            created_revs: BTreeMap::new(),
             activity: BTreeMap::new(),
             analysis: BTreeMap::new(),
         }
@@ -407,7 +406,7 @@ mod tests {
         };
         let mut s = cluster();
         // web was recreated at revision 20; web-0 and web-1 are its old incarnation's.
-        s.created_revs.insert("web".into(), 20);
+        s.deployments[0].metadata.create_revision = 20;
         s.deployments[0].metadata.resource_version = 25;
         s.pods = vec![
             owned(running("web-0", "web", "n1"), "web", 7),
