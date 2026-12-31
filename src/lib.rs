@@ -14,8 +14,8 @@ pub use evacuate::{
     EvacuateState, EvacuationPlan, NodeRiskInput, PodMove, PodPlacement,
 };
 pub use pack::{
-    plan_packing, BlockedNode, MoveCost, PackBlockReason, PackConfig, PackInput, PackMove,
-    PackNode, PackPod, PackingPlan,
+    plan_packing, BlockedNode, MoveCost, PackBlockReason, PackConfig, PackDimension, PackInput,
+    PackMove, PackNode, PackPod, PackingPlan,
 };
 pub use plan::{plan, Plan, Proposed};
 pub use reconcile::{

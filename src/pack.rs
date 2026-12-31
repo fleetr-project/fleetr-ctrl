@@ -4,23 +4,30 @@
 //! Pod requests/move costs, and a [`PackConfig`]. It proposes Pod moves
 //! that empty the least-loaded Nodes first (so a caller can later drain
 //! and sleep them), without exceeding any target Node's usable capacity
-//! and without moving a Pod whose move cost forbids it. It performs no
+//! in either resource dimension (CPU or memory) and without moving a Pod
+//! whose move cost forbids it. It performs no
 //! moves itself; draining/sleeping Nodes, power/scale-in plugin hooks,
 //! scheduler placement changes, and wiring into the server loop are
 //! follow-up work.
 //!
-//! Algorithm: candidate Nodes are tried in ascending load order (used /
-//! capacity, name as tie-break). For each candidate, its Pods are placed
-//! first-fit-decreasing by request size onto target Nodes ordered
-//! fullest-first (name as tie-break). Emptying is atomic per Node: if
+//! Algorithm: candidate Nodes are tried in ascending dominant-load order
+//! (the larger of used/capacity over CPU and memory, name as tie-break).
+//! For each candidate, its Pods are placed first-fit-decreasing by
+//! dominant-resource share (the larger of CPU request / candidate CPU
+//! capacity and memory request / candidate memory capacity; CPU request,
+//! memory request, then name break ties) within each move-cost tier, onto
+//! target Nodes ordered fullest-first by dominant load (name as
+//! tie-break). Emptying is atomic per Node: if
 //! every Pod on the candidate has a feasible target, all moves are
 //! committed and the Node is reported empty; otherwise no move from that
 //! Node is proposed and the Node is reported blocked with the Pod and
 //! reason that stopped it. A half-emptied Node is never proposed.
 //!
 //! Rules:
-//! - Capacity headroom: a target may only be filled up to
-//!   `capacity * (100 - headroom_percent) / 100` (integer math). A Pod
+//! - Capacity headroom: per dimension, a target may only be filled up to
+//!   `capacity * (100 - headroom_percent) / 100` (integer math), and a
+//!   placement is feasible only if both dimensions fit. A target already
+//!   over its usable capacity in either dimension receives nothing. A Pod
 //!   already on a Node counts against that Node's load even if the Node
 //!   starts over its usable capacity; the planner just never adds to it
 //!   beyond the usable limit.
@@ -41,6 +48,10 @@
 //! - Anti-affinity: Pods sharing an `anti_affinity_group` must not end
 //!   up on the same Node. The check covers Pods already on the target
 //!   and Pods this plan moves onto it.
+//!
+//! Integration wiring must supply both CPU and memory figures (Node
+//! capacities and Pod requests, each dimension in one consistent unit);
+//! there is no CPU-only fallback that would silently ignore memory.
 //!
 //! Input hygiene: duplicate Node or Pod names keep the first entry in
 //! sorted order, and a Pod naming an unknown Node is reported in
@@ -79,13 +90,20 @@ impl Default for PackConfig {
     }
 }
 
-/// One Node and its total capacity, in the same unit as Pod requests
-/// (for example millicpu). One dimension only; multi-resource packing
-/// is a follow-up if a second dimension ever binds.
+/// A resource dimension packing accounts for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackDimension {
+    Cpu,
+    Memory,
+}
+
+/// One Node and its total capacities, in the same units as the matching
+/// Pod requests (for example millicpu and bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackNode {
     pub name: String,
-    pub capacity: u64,
+    pub cpu_capacity: u64,
+    pub memory_capacity: u64,
 }
 
 /// How expensive moving a Pod is.
@@ -106,8 +124,11 @@ pub enum MoveCost {
 pub struct PackPod {
     pub name: String,
     pub node: String,
-    /// Requested capacity, in the same unit as [`PackNode::capacity`].
-    pub request: u64,
+    /// Requested CPU, in the same unit as [`PackNode::cpu_capacity`].
+    pub cpu_request: u64,
+    /// Requested memory, in the same unit as
+    /// [`PackNode::memory_capacity`].
+    pub memory_request: u64,
     pub move_cost: MoveCost,
     /// Pods sharing a group must not share a Node; `None` means no
     /// anti-affinity constraint.
@@ -136,7 +157,11 @@ pub enum PackBlockReason {
     /// A Pod on the Node has [`MoveCost::Forbidden`].
     ImmovablePod,
     /// No awake target has room for the Pod within the headroom limit.
-    NoTargetCapacity,
+    /// The dimension named is the one that stopped the placement:
+    /// [`PackDimension::Memory`] when some awake target had CPU room
+    /// but no target fit in both dimensions, otherwise
+    /// [`PackDimension::Cpu`].
+    NoTargetCapacity(PackDimension),
     /// Some awake target has room, but every such target already holds
     /// (or is planned to receive) a Pod from the same anti-affinity
     /// group.
@@ -154,8 +179,9 @@ pub struct BlockedNode {
 /// The packing plan for one tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackingPlan {
-    /// Proposed moves, ordered by candidate Node (least loaded first),
-    /// then move-cost tier, then request size descending, then Pod name.
+    /// Proposed moves, ordered by candidate Node (least dominant-loaded
+    /// first), then move-cost tier, then dominant-resource share
+    /// descending, then Pod name.
     pub moves: Vec<PackMove>,
     /// Nodes with no Pods after the plan (including Nodes that were
     /// already empty), sorted by name. These are the Nodes a caller may
@@ -183,17 +209,46 @@ fn load_cmp(used_a: u64, cap_a: u64, used_b: u64, cap_b: u64) -> std::cmp::Order
     lhs.cmp(&rhs)
 }
 
+/// The dominant load of a Node as a `(used, capacity)` pair: whichever
+/// of CPU and memory has the larger used/capacity ratio (CPU on a tie).
+fn dominant_load(used: (u64, u64), capacity: (u64, u64)) -> (u64, u64) {
+    if load_cmp(used.1, capacity.1, used.0, capacity.0) == std::cmp::Ordering::Greater {
+        (used.1, capacity.1)
+    } else {
+        (used.0, capacity.0)
+    }
+}
+
+/// Compare two Nodes' dominant loads; `used`/`capacity` are
+/// `(cpu, memory)` pairs.
+fn dominant_cmp(
+    used_a: (u64, u64),
+    cap_a: (u64, u64),
+    used_b: (u64, u64),
+    cap_b: (u64, u64),
+) -> std::cmp::Ordering {
+    let a = dominant_load(used_a, cap_a);
+    let b = dominant_load(used_b, cap_b);
+    load_cmp(a.0, a.1, b.0, b.1)
+}
+
 /// Plan Pod moves that empty the least-loaded Nodes. See the module
 /// docs for the algorithm and rules.
 pub fn plan_packing(input: &PackInput) -> PackingPlan {
     // Sort copies of the input so the plan does not depend on the
     // caller's ordering, then drop duplicate names deterministically.
     let mut nodes = input.nodes.clone();
-    nodes.sort_by(|a, b| a.name.cmp(&b.name).then(a.capacity.cmp(&b.capacity)));
+    nodes.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then(a.cpu_capacity.cmp(&b.cpu_capacity))
+            .then(a.memory_capacity.cmp(&b.memory_capacity))
+    });
     nodes.dedup_by(|a, b| a.name == b.name);
-    let capacity: BTreeMap<&str, u64> = nodes
+    // (cpu, memory) capacity per Node.
+    let capacity: BTreeMap<&str, (u64, u64)> = nodes
         .iter()
-        .map(|n| (n.name.as_str(), n.capacity))
+        .map(|n| (n.name.as_str(), (n.cpu_capacity, n.memory_capacity)))
         .collect();
 
     let mut pods = input.pods.clone();
@@ -201,7 +256,8 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
         a.name
             .cmp(&b.name)
             .then(a.node.cmp(&b.node))
-            .then(b.request.cmp(&a.request))
+            .then(b.cpu_request.cmp(&a.cpu_request))
+            .then(b.memory_request.cmp(&a.memory_request))
             .then(a.move_cost.cmp(&b.move_cost))
             .then(a.anti_affinity_group.cmp(&b.anti_affinity_group))
     });
@@ -210,7 +266,9 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
     let mut plan = PackingPlan::default();
     // Planned placement state: used capacity and anti-affinity groups
     // per Node, updated as moves commit.
-    let mut used: BTreeMap<&str, u64> = nodes.iter().map(|n| (n.name.as_str(), 0)).collect();
+    // (cpu, memory) used per Node.
+    let mut used: BTreeMap<&str, (u64, u64)> =
+        nodes.iter().map(|n| (n.name.as_str(), (0, 0))).collect();
     let mut groups: BTreeMap<&str, BTreeSet<&str>> = nodes
         .iter()
         .map(|n| (n.name.as_str(), BTreeSet::new()))
@@ -224,7 +282,8 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
             Some(list) => {
                 list.push(pod);
                 let total = used.get_mut(pod.node.as_str()).expect("node known");
-                *total = total.saturating_add(pod.request);
+                total.0 = total.0.saturating_add(pod.cpu_request);
+                total.1 = total.1.saturating_add(pod.memory_request);
                 if let Some(group) = &pod.anti_affinity_group {
                     groups
                         .get_mut(pod.node.as_str())
@@ -250,7 +309,8 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
         .map(|n| n.name.as_str())
         .filter(|name| !pods_on[name].is_empty())
         .collect();
-    candidates.sort_by(|a, b| load_cmp(used[a], capacity[a], used[b], capacity[b]).then(a.cmp(b)));
+    candidates
+        .sort_by(|a, b| dominant_cmp(used[a], capacity[a], used[b], capacity[b]).then(a.cmp(b)));
 
     let mut received: BTreeSet<&str> = BTreeSet::new();
     for candidate in candidates {
@@ -268,10 +328,16 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
         // Place this Node's Pods tentatively; commit only if all fit.
         let mut order: Vec<&PackPod> = pods_on[candidate].clone();
         order.sort_by(|a, b| {
-            a.move_cost
-                .cmp(&b.move_cost)
-                .then(b.request.cmp(&a.request))
-                .then(a.name.cmp(&b.name))
+            a.move_cost.cmp(&b.move_cost).then_with(|| {
+                // First-fit-decreasing by dominant-resource share
+                // against the candidate Node's capacities.
+                let share_a = dominant_load((a.cpu_request, a.memory_request), capacity[candidate]);
+                let share_b = dominant_load((b.cpu_request, b.memory_request), capacity[candidate]);
+                load_cmp(share_b.0, share_b.1, share_a.0, share_a.1)
+                    .then(b.cpu_request.cmp(&a.cpu_request))
+                    .then(b.memory_request.cmp(&a.memory_request))
+                    .then(a.name.cmp(&b.name))
+            })
         });
         let mut trial_used = used.clone();
         let mut trial_groups = groups.clone();
@@ -294,15 +360,28 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
                 .filter(|name| *name != candidate && !emptied.contains(name))
                 .collect();
             targets.sort_by(|a, b| {
-                load_cmp(trial_used[b], capacity[b], trial_used[a], capacity[a]).then(a.cmp(b))
+                dominant_cmp(trial_used[b], capacity[b], trial_used[a], capacity[a]).then(a.cmp(b))
             });
             let mut room_but_conflict = false;
+            // Some target had CPU room, so memory is what stopped the
+            // placement if no target fits in both dimensions.
+            let mut cpu_room_somewhere = false;
             let mut placed = None;
             for target in targets {
-                let usable = usable_capacity(capacity[target], input.config.headroom_percent);
+                let usable_cpu = usable_capacity(capacity[target].0, input.config.headroom_percent);
+                let usable_memory =
+                    usable_capacity(capacity[target].1, input.config.headroom_percent);
                 // Compare in u128: saturating u64 addition would make
                 // a full u64::MAX target look like it still fits.
-                if u128::from(trial_used[target]) + u128::from(pod.request) > u128::from(usable) {
+                if u128::from(trial_used[target].0) + u128::from(pod.cpu_request)
+                    > u128::from(usable_cpu)
+                {
+                    continue;
+                }
+                cpu_room_somewhere = true;
+                if u128::from(trial_used[target].1) + u128::from(pod.memory_request)
+                    > u128::from(usable_memory)
+                {
                     continue;
                 }
                 if let Some(group) = &pod.anti_affinity_group {
@@ -317,7 +396,8 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
             match placed {
                 Some(target) => {
                     let total = trial_used.get_mut(target).expect("node known");
-                    *total = total.saturating_add(pod.request);
+                    total.0 = total.0.saturating_add(pod.cpu_request);
+                    total.1 = total.1.saturating_add(pod.memory_request);
                     if let Some(group) = &pod.anti_affinity_group {
                         trial_groups
                             .get_mut(target)
@@ -336,8 +416,10 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
                         pod: pod.name.clone(),
                         reason: if room_but_conflict {
                             PackBlockReason::AntiAffinityConflict
+                        } else if cpu_room_somewhere {
+                            PackBlockReason::NoTargetCapacity(PackDimension::Memory)
                         } else {
-                            PackBlockReason::NoTargetCapacity
+                            PackBlockReason::NoTargetCapacity(PackDimension::Cpu)
                         },
                     });
                     break;
@@ -372,18 +454,42 @@ pub fn plan_packing(input: &PackInput) -> PackingPlan {
 mod tests {
     use super::*;
 
+    /// Node whose memory capacity mirrors its CPU capacity, so the
+    /// pre-memory tests below keep their one-dimensional meaning.
     fn node(name: &str, capacity: u64) -> PackNode {
         PackNode {
             name: name.to_string(),
-            capacity,
+            cpu_capacity: capacity,
+            memory_capacity: capacity,
         }
     }
 
+    fn node_mem(name: &str, cpu_capacity: u64, memory_capacity: u64) -> PackNode {
+        PackNode {
+            name: name.to_string(),
+            cpu_capacity,
+            memory_capacity,
+        }
+    }
+
+    /// Pod whose memory request mirrors its CPU request (see `node`).
     fn pod(name: &str, node: &str, request: u64) -> PackPod {
         PackPod {
             name: name.to_string(),
             node: node.to_string(),
-            request,
+            cpu_request: request,
+            memory_request: request,
+            move_cost: MoveCost::Normal,
+            anti_affinity_group: None,
+        }
+    }
+
+    fn pod_mem(name: &str, node: &str, cpu_request: u64, memory_request: u64) -> PackPod {
+        PackPod {
+            name: name.to_string(),
+            node: node.to_string(),
+            cpu_request,
+            memory_request,
             move_cost: MoveCost::Normal,
             anti_affinity_group: None,
         }
@@ -440,7 +546,7 @@ mod tests {
         assert!(plan
             .blocked_nodes
             .iter()
-            .all(|b| b.reason == PackBlockReason::NoTargetCapacity));
+            .all(|b| b.reason == PackBlockReason::NoTargetCapacity(PackDimension::Cpu)));
     }
 
     #[test]
@@ -592,7 +698,7 @@ mod tests {
                 .iter()
                 .find(|b| b.node == "b")
                 .map(|b| (b.pod.as_str(), b.reason)),
-            Some(("p2", PackBlockReason::NoTargetCapacity))
+            Some(("p2", PackBlockReason::NoTargetCapacity(PackDimension::Cpu)))
         );
         // An exact fit at the extreme still packs: (MAX - 10) + 10.
         let plan = plan_packing(&input(
@@ -615,20 +721,95 @@ mod tests {
     }
 
     #[test]
+    fn memory_blocked_node_is_reported_blocked_on_memory() {
+        // b is CPU-emptyable onto a (10+10 <= 100 CPU) but a has no
+        // memory headroom (90+20 > 100): no moves, b stays awake, and
+        // the blocked report names memory and the Pod that stopped it.
+        let plan = plan_packing(&input(
+            vec![node_mem("a", 100, 100), node_mem("b", 100, 100)],
+            vec![pod_mem("p1", "a", 10, 90), pod_mem("p2", "b", 10, 20)],
+        ));
+        assert!(plan.moves.is_empty());
+        assert!(plan.emptied_nodes.is_empty());
+        assert_eq!(
+            plan.blocked_nodes
+                .iter()
+                .find(|b| b.node == "b")
+                .map(|b| (b.pod.as_str(), b.reason)),
+            Some((
+                "p2",
+                PackBlockReason::NoTargetCapacity(PackDimension::Memory)
+            ))
+        );
+    }
+
+    #[test]
+    fn plan_fitting_in_both_dimensions_empties_the_node() {
+        // b's Pod fits a in CPU (50+10) and memory (50+40) alike.
+        let plan = plan_packing(&input(
+            vec![node_mem("a", 100, 100), node_mem("b", 100, 100)],
+            vec![pod_mem("p1", "a", 50, 50), pod_mem("p2", "b", 10, 40)],
+        ));
+        assert_eq!(plan.emptied_nodes, vec!["b"]);
+        assert_eq!(plan.moves.len(), 1);
+        assert_eq!(plan.moves[0].to_node, "a");
+    }
+
+    #[test]
+    fn memory_dominant_pod_is_placed_before_cpu_heavier_one() {
+        // Dominant-resource share: p_mem (50% memory) outranks p_cpu
+        // (30% CPU) even though p_cpu has the larger CPU request, so
+        // plain CPU first-fit-decreasing order would differ.
+        let plan = plan_packing(&input(
+            vec![node_mem("a", 100, 100), node_mem("b", 100, 100)],
+            vec![
+                pod_mem("p1", "a", 60, 10),
+                pod_mem("p_cpu", "b", 30, 0),
+                pod_mem("p_mem", "b", 10, 50),
+            ],
+        ));
+        let order: Vec<&str> = plan.moves.iter().map(|m| m.pod.as_str()).collect();
+        assert_eq!(order, vec!["p_mem", "p_cpu"]);
+        assert_eq!(plan.emptied_nodes, vec!["b"]);
+    }
+
+    #[test]
+    fn target_over_usable_memory_capacity_receives_nothing() {
+        // a is already over its usable memory capacity (95 > 90 with
+        // 10% headroom) while its CPU is nearly idle. Even b's
+        // zero-memory Pod must not land there.
+        let mut inp = input(
+            vec![node_mem("a", 100, 100), node_mem("b", 100, 100)],
+            vec![pod_mem("p1", "a", 10, 95), pod_mem("p2", "b", 10, 0)],
+        );
+        inp.config.headroom_percent = 10;
+        let plan = plan_packing(&inp);
+        assert!(plan.moves.is_empty());
+        assert!(plan.emptied_nodes.is_empty());
+        assert_eq!(
+            plan.blocked_nodes
+                .iter()
+                .find(|b| b.node == "b")
+                .map(|b| b.reason),
+            Some(PackBlockReason::NoTargetCapacity(PackDimension::Memory))
+        );
+    }
+
+    #[test]
     fn deterministic_under_shuffled_input() {
         let nodes = vec![
-            node("a", 100),
-            node("b", 80),
-            node("c", 120),
-            node("d", 100),
+            node_mem("a", 100, 90),
+            node_mem("b", 80, 120),
+            node_mem("c", 120, 70),
+            node_mem("d", 100, 100),
         ];
         let pods = vec![
-            pod("p1", "a", 50),
-            pod("p2", "b", 20),
-            pod("p3", "c", 30),
-            pod("p4", "d", 10),
-            pod("p5", "b", 15),
-            pod("p6", "c", 25),
+            pod_mem("p1", "a", 50, 10),
+            pod_mem("p2", "b", 20, 45),
+            pod_mem("p3", "c", 30, 20),
+            pod_mem("p4", "d", 10, 35),
+            pod_mem("p5", "b", 15, 5),
+            pod_mem("p6", "c", 25, 15),
         ];
         let base = plan_packing(&input(nodes.clone(), pods.clone()));
         let mut shuffled_nodes = nodes;
@@ -666,26 +847,33 @@ mod tests {
             let headroom = (rng.below(4) * 10) as u32; // 0, 10, 20, 30
             let node_count = 2 + rng.below(5) as usize;
             let nodes: Vec<PackNode> = (0..node_count)
-                .map(|i| node(&format!("n{i}"), 50 + rng.below(100)))
+                .map(|i| node_mem(&format!("n{i}"), 50 + rng.below(100), 50 + rng.below(100)))
                 .collect();
             // Generate a placement that already respects usable
-            // capacity, so any excess after the plan is the planner's.
-            let mut remaining: Vec<u64> = nodes
+            // capacity in both dimensions, so any excess after the
+            // plan is the planner's.
+            let mut remaining: Vec<(u64, u64)> = nodes
                 .iter()
-                .map(|n| usable_capacity(n.capacity, headroom))
+                .map(|n| {
+                    (
+                        usable_capacity(n.cpu_capacity, headroom),
+                        usable_capacity(n.memory_capacity, headroom),
+                    )
+                })
                 .collect();
             let mut node_groups: Vec<BTreeSet<String>> =
                 (0..node_count).map(|_| BTreeSet::new()).collect();
             let mut pods = Vec::new();
             for i in 0..rng.below(20) {
-                let request = 1 + rng.below(40);
+                let cpu_request = 1 + rng.below(40);
+                let memory_request = 1 + rng.below(40);
                 let group = if rng.below(3) == 0 {
                     Some(format!("g{}", rng.below(3)))
                 } else {
                     None
                 };
                 let fitting: Vec<usize> = (0..node_count)
-                    .filter(|&j| remaining[j] >= request)
+                    .filter(|&j| remaining[j].0 >= cpu_request && remaining[j].1 >= memory_request)
                     .filter(|&j| {
                         group
                             .as_ref()
@@ -697,8 +885,14 @@ mod tests {
                     continue;
                 }
                 let j = fitting[rng.below(fitting.len() as u64) as usize];
-                remaining[j] -= request;
-                let mut p = pod(&format!("p{i}"), &nodes[j].name, request);
+                remaining[j].0 -= cpu_request;
+                remaining[j].1 -= memory_request;
+                let mut p = pod_mem(
+                    &format!("p{i}"),
+                    &nodes[j].name,
+                    cpu_request,
+                    memory_request,
+                );
                 p.move_cost = match rng.below(5) {
                     0 => MoveCost::Forbidden,
                     1 => MoveCost::High,
@@ -743,16 +937,27 @@ mod tests {
                 placement.insert(m.pod.as_str(), m.to_node.as_str());
             }
             for n in &nodes {
-                let used: u64 = pods
+                let used_cpu: u64 = pods
                     .iter()
                     .filter(|p| placement[p.name.as_str()] == n.name)
-                    .map(|p| p.request)
+                    .map(|p| p.cpu_request)
+                    .sum();
+                let used_memory: u64 = pods
+                    .iter()
+                    .filter(|p| placement[p.name.as_str()] == n.name)
+                    .map(|p| p.memory_request)
                     .sum();
                 assert!(
-                    used <= usable_capacity(n.capacity, headroom),
-                    "seed {seed}: Node {} used {used} over usable {}",
+                    used_cpu <= usable_capacity(n.cpu_capacity, headroom),
+                    "seed {seed}: Node {} cpu {used_cpu} over usable {}",
                     n.name,
-                    usable_capacity(n.capacity, headroom)
+                    usable_capacity(n.cpu_capacity, headroom)
+                );
+                assert!(
+                    used_memory <= usable_capacity(n.memory_capacity, headroom),
+                    "seed {seed}: Node {} memory {used_memory} over usable {}",
+                    n.name,
+                    usable_capacity(n.memory_capacity, headroom)
                 );
                 let empty = pods.iter().all(|p| placement[p.name.as_str()] != n.name);
                 assert_eq!(
