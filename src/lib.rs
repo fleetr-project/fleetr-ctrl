@@ -6,6 +6,7 @@ pub mod pack;
 pub mod plan;
 pub mod reconcile;
 pub mod rollback;
+pub mod volume;
 
 pub use deps::{dependency_problems, DependencyProblem, ProblemKind};
 pub use evacuate::{
@@ -24,3 +25,4 @@ pub use rollback::{
     decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
     RollbackState,
 };
+pub use volume::{plan_volumes, UnplacedVolume, VolumeAction, VolumePlan};
