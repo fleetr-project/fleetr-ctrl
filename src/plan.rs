@@ -4,8 +4,8 @@
 //! revision) and the proposed objects by shared reference. It has no store
 //! handle and works on a private copy, so it cannot write: the read-only view
 //! is enforced by the signature. It applies the proposal in memory, then runs
-//! [`reconcile`] and [`fleetr_sched::schedule`] to a fixed point and diffs the
-//! result against the input.
+//! [`reconcile`] and [`fleetr_sched::schedule_with_volumes`] to a fixed
+//! point and diffs the result against the input.
 
 use crate::reconcile::{reconcile_with_analysis, Action, State};
 use fleetr_api::types::{Deployment, Node, Pod, PodPhase};
@@ -157,7 +157,10 @@ pub fn plan(current: &State, proposed: &Proposed) -> Plan {
                 input.state = state;
             }
         }
-        let binds = fleetr_sched::schedule(&s.nodes, &s.pods);
+        // Locality-aware, like the real scheduler pass: a dry run must not
+        // preview a bind the Volume replica locality scoring would not pick.
+        let binds =
+            fleetr_sched::schedule_with_volumes(&s.nodes, &s.pods, &s.volumes, &s.volume_claims);
         if actions.is_empty() && binds.is_empty() {
             out.converged = true;
             break;
@@ -294,8 +297,9 @@ fn upsert<T: Clone>(
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        Container, DeploymentSpec, NodeSpec, NodeStatus, ObjectMeta, PodPhase, PodSpec, PodStatus,
-        PodTemplate, Resources,
+        AccessMode, Container, DeploymentSpec, NodeSpec, NodeStatus, ObjectMeta, PodPhase, PodSpec,
+        PodStatus, PodTemplate, ReplicaSyncState, Resources, Volume, VolumeClaim, VolumeClaimSpec,
+        VolumeReplicaStatus, VolumeSpec, VolumeStatus,
     };
 
     const TTL: u64 = 10;
@@ -701,5 +705,76 @@ mod tests {
         );
         assert_eq!(names(&p.created), [("solo", Some("n1"))]);
         assert_eq!(p.bound, [("waiting".to_string(), "n1".to_string())]);
+    }
+
+    #[test]
+    fn proposed_pod_with_claim_is_planned_onto_its_replica_node() {
+        // n1 and n2 both hold 1000m; a 400m filler already runs on n1, so
+        // least-allocated alone sends a new 100m Pod to the emptier n2. The
+        // claim's Volume has an in-sync replica on n1, and that locality
+        // component outweighs n1's extra load.
+        let mut filler = running("filler", "filler", "n1");
+        filler.spec.containers[0].resources.cpu_millis = 400;
+        let s = State {
+            deployments: vec![],
+            pods: vec![filler],
+            nodes: vec![node("n1", 1000), node("n2", 1000)],
+            volumes: vec![Volume {
+                metadata: ObjectMeta {
+                    name: "data".into(),
+                    ..Default::default()
+                },
+                spec: VolumeSpec {
+                    size_bytes: 1 << 20,
+                    replicas: 1,
+                    access_mode: AccessMode::ReadWriteOnce,
+                    nodes: Some(vec!["n1".into()]),
+                },
+                status: VolumeStatus {
+                    ready: true,
+                    replicas: vec![VolumeReplicaStatus {
+                        node: "n1".into(),
+                        state: ReplicaSyncState::InSync,
+                        generation: 1,
+                        corrupt_extents: 0,
+                    }],
+                },
+            }],
+            volume_claims: vec![VolumeClaim {
+                metadata: ObjectMeta {
+                    name: "data".into(),
+                    ..Default::default()
+                },
+                spec: VolumeClaimSpec {
+                    size_bytes: 1 << 20,
+                    access_mode: AccessMode::ReadWriteOnce,
+                    volume_name: Some("data".into()),
+                },
+            }],
+            ..cluster()
+        };
+        let proposed = |with_claim: bool| {
+            let mut p = running("new", "new", "x");
+            p.spec.node_name = None;
+            p.status = Default::default();
+            if with_claim {
+                p.spec.volume_claims = vec!["data".into()];
+            }
+            plan(
+                &s,
+                &Proposed {
+                    pods: vec![p],
+                    ..Default::default()
+                },
+            )
+        };
+        let with_claim = proposed(true);
+        assert!(with_claim.converged, "{with_claim:?}");
+        assert_eq!(names(&with_claim.created), [("new", Some("n1"))]);
+        // The otherwise identical Pod without the claim goes to emptier n2,
+        // so the n1 bind above comes from locality, not from the load.
+        let without_claim = proposed(false);
+        assert!(without_claim.converged, "{without_claim:?}");
+        assert_eq!(names(&without_claim.created), [("new", Some("n2"))]);
     }
 }
