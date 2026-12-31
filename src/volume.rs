@@ -12,29 +12,37 @@
 //!
 //! Placement rules:
 //! - A Node is *live* exactly as in `reconcile`: `status.ready` with a
-//!   fresh lease (`now_ms < renewed + lease_ttl_ms`). `unschedulable`
-//!   is not consulted in this slice (shortcut: cordoning a Node does not
-//!   yet move or block replicas; revisit when the data plane can drain
-//!   a replica, which is when placement must react to it).
+//!   fresh lease (`now_ms < renewed + lease_ttl_ms`). A live Node is
+//!   *eligible* for a new replica only if it is also schedulable
+//!   (`spec.unschedulable` is false): cordoning a Node stops it
+//!   receiving new replicas. An existing chain member on a cordoned
+//!   Node is not moved by this slice (shortcut: draining a replica off
+//!   a cordoned Node needs the data plane; revisit when it can drain),
+//!   so a correct chain containing a cordoned Node stays correct and
+//!   plans no action. A chain that needs (re)placement, however, is
+//!   planned only onto eligible Nodes: a cordoned survivor is not
+//!   carried into the replanned chain.
 //! - A Volume needs placement when `spec.nodes` is unset, has a length
 //!   other than `spec.replicas`, repeats a Node, or names a Node that
 //!   is not live. A correctly placed Volume plans no action, so the
 //!   plan is a fixed point of itself.
-//! - The planned chain has exactly `spec.replicas` distinct live Nodes,
-//!   never a short chain. Surviving current chain members keep their
+//! - The planned chain has exactly `spec.replicas` distinct eligible
+//!   Nodes, never a short chain. Surviving eligible chain members keep their
 //!   positions and order (the chain order is the replication order, so
 //!   keeping survivors in place avoids re-syncing data that is already
 //!   current); if `spec.replicas` shrank below the surviving count, the
-//!   earliest survivors are kept. Remaining slots are filled from live
+//!   earliest survivors are kept. Remaining slots are filled from eligible
 //!   Nodes not already in the chain, least loaded first -- load is the
 //!   number of chains (already correct, or planned earlier in this
 //!   pass) naming the Node -- with the Node name as tie-break. Volumes
 //!   are processed in name order, so the same snapshot always yields
 //!   the same chains regardless of input order.
-//! - If fewer live Nodes than `spec.replicas` exist (or `spec.replicas`
-//!   is 0, which fleetr-api validation rejects; checked defensively),
-//!   nothing is planned for that Volume and it is reported in
-//!   [`VolumePlan::unplaced`] with the counts, never as a short chain.
+//! - If fewer eligible Nodes than `spec.replicas` exist -- including
+//!   when only cordoned Nodes could make up the difference -- (or
+//!   `spec.replicas` is 0, which fleetr-api validation rejects; checked
+//!   defensively), nothing is planned for that Volume and it is
+//!   reported in [`VolumePlan::unplaced`] with the live and eligible
+//!   counts, never as a short chain.
 //!
 //! Binding rules:
 //! - A claim with `spec.volume_name` set is bound and plans nothing,
@@ -83,15 +91,19 @@ pub enum VolumeAction {
     },
 }
 
-/// A Volume that needs a chain but cannot get a full one from the live
-/// Nodes in this snapshot.
+/// A Volume that needs a chain but cannot get a full one from the
+/// eligible Nodes in this snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnplacedVolume {
     pub volume: String,
     /// `spec.replicas`: the chain length that was wanted.
     pub replicas: u64,
-    /// Distinct live Nodes available to place on.
+    /// Distinct live Nodes in the snapshot.
     pub live_nodes: usize,
+    /// Distinct live, schedulable Nodes a new replica may be placed
+    /// on. `live_nodes - eligible_nodes` is the cordoned count, so a
+    /// shortfall caused by cordoning is visible in the counts.
+    pub eligible_nodes: usize,
 }
 
 /// The result of one [`plan_volumes`] pass. `actions` is ordered:
@@ -136,6 +148,15 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
         .filter(|n| node_live(s, n))
         .map(|n| n.metadata.name.as_str())
         .collect();
+    // Eligible for a *new* replica: live and not cordoned. Correctness
+    // of an existing chain is judged against `live` alone, so a
+    // cordoned member does not make its chain incorrect.
+    let eligible: BTreeSet<&str> = s
+        .nodes
+        .iter()
+        .filter(|n| node_live(s, n) && !n.spec.unschedulable)
+        .map(|n| n.metadata.name.as_str())
+        .collect();
 
     let mut volumes: Vec<&Volume> = s.volumes.iter().collect();
     volumes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
@@ -161,34 +182,35 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
             continue;
         }
         let wanted = v.spec.replicas;
-        if wanted == 0 || wanted > live.len() as u64 {
+        if wanted == 0 || wanted > eligible.len() as u64 {
             plan.unplaced.push(UnplacedVolume {
                 volume: v.metadata.name.clone(),
                 replicas: wanted,
                 live_nodes: live.len(),
+                eligible_nodes: eligible.len(),
             });
             continue;
         }
         let wanted = wanted as usize;
-        // Survivors keep position and order; a repeated or dead member
-        // drops out, and a shrunk replica count keeps the earliest
-        // survivors.
+        // Survivors keep position and order; a repeated, dead or
+        // cordoned member drops out of a replanned chain, and a shrunk
+        // replica count keeps the earliest survivors.
         let mut chain: Vec<String> = Vec::with_capacity(wanted);
         for n in v.spec.nodes.as_deref().unwrap_or_default() {
             if chain.len() == wanted {
                 break;
             }
-            if live.contains(n.as_str()) && !chain.contains(n) {
+            if eligible.contains(n.as_str()) && !chain.contains(n) {
                 chain.push(n.clone());
             }
         }
         // Fill the rest least-loaded first, name as tie-break.
         while chain.len() < wanted {
-            let next = live
+            let next = eligible
                 .iter()
                 .filter(|n| !chain.iter().any(|c| c == *n))
                 .min_by(|a, b| load[*a].cmp(&load[*b]).then_with(|| a.cmp(b)))
-                .expect("wanted <= live.len() checked above");
+                .expect("wanted <= eligible.len() checked above");
             chain.push((*next).to_string());
         }
         for n in &chain {
@@ -384,6 +406,7 @@ mod tests {
                 volume: "data".into(),
                 replicas: 3,
                 live_nodes: 2,
+                eligible_nodes: 2,
             }]
         );
     }
@@ -504,5 +527,75 @@ mod tests {
             }
         }
         assert_eq!(plan_volumes(&applied), VolumePlan::default());
+    }
+
+    #[test]
+    fn new_placement_skips_a_cordoned_node() {
+        // n1 is live but cordoned: an unset chain is placed on the
+        // schedulable Nodes only. Ignoring `unschedulable` would pick
+        // n1 first (least loaded, name tie-break).
+        let mut s = state(3, vec![volume("data", 2, None)], vec![]);
+        s.nodes[0].spec.unschedulable = true;
+        let plan = plan_volumes(&s);
+        assert_eq!(
+            plan.actions,
+            [VolumeAction::PlaceChain {
+                volume: "data".into(),
+                nodes: vec!["n2".into(), "n3".into()],
+                expected_resource_version: 7,
+            }]
+        );
+        assert!(plan.unplaced.is_empty());
+    }
+
+    #[test]
+    fn correct_chain_on_a_cordoned_node_is_untouched() {
+        // The existing chain already sits on cordoned n1: cordoning
+        // does not move it, so the plan stays a fixed point with no
+        // action and no unplaced report.
+        let mut s = state(3, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        s.nodes[0].spec.unschedulable = true;
+        assert_eq!(plan_volumes(&s), VolumePlan::default());
+    }
+
+    #[test]
+    fn placement_only_cordoned_nodes_could_satisfy_is_unplaced() {
+        // 3 live Nodes but only n1 schedulable, so 2 replicas cannot
+        // be placed without a cordoned Node: no short chain, and the
+        // counts show the cordoning shortfall (3 live, 1 eligible).
+        // Ignoring `unschedulable` would place the chain instead.
+        let mut s = state(3, vec![volume("data", 2, None)], vec![]);
+        s.nodes[1].spec.unschedulable = true;
+        s.nodes[2].spec.unschedulable = true;
+        let plan = plan_volumes(&s);
+        assert_eq!(plan.actions, []);
+        assert_eq!(
+            plan.unplaced,
+            [UnplacedVolume {
+                volume: "data".into(),
+                replicas: 2,
+                live_nodes: 3,
+                eligible_nodes: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn replanned_chain_drops_a_cordoned_survivor() {
+        // The chain needs placement (2 members, 3 replicas) and one
+        // member sits on cordoned n1: the replanned chain is built
+        // only from eligible Nodes, keeping survivor n2 in place.
+        let mut s = state(4, vec![volume("data", 3, Some(&["n1", "n2"]))], vec![]);
+        s.nodes[0].spec.unschedulable = true;
+        let plan = plan_volumes(&s);
+        assert_eq!(
+            plan.actions,
+            [VolumeAction::PlaceChain {
+                volume: "data".into(),
+                nodes: vec!["n2".into(), "n3".into(), "n4".into()],
+                expected_resource_version: 7,
+            }]
+        );
+        assert!(plan.unplaced.is_empty());
     }
 }
