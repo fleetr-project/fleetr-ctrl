@@ -15,17 +15,24 @@
 //!   fresh lease (`now_ms < renewed + lease_ttl_ms`). A live Node is
 //!   *eligible* for a new replica only if it is also schedulable
 //!   (`spec.unschedulable` is false): cordoning a Node stops it
-//!   receiving new replicas. An existing chain member on a cordoned
-//!   Node is not moved by this slice (shortcut: draining a replica off
-//!   a cordoned Node needs the data plane; revisit when it can drain),
-//!   so a correct chain containing a cordoned Node stays correct and
-//!   plans no action. A chain that needs (re)placement, however, is
-//!   planned only onto eligible Nodes: a cordoned survivor is not
-//!   carried into the replanned chain.
+//!   receiving new replicas, and an existing chain member on a live
+//!   but cordoned Node is drained off it: when a full replacement
+//!   chain of eligible Nodes exists, the chain is replanned without
+//!   the cordoned member, so cordoning a Node for maintenance does
+//!   not leave a replica parked on it forever. The planner only
+//!   writes `spec.nodes`; re-syncing a moved replica onto its new
+//!   Node remains data-plane work, exactly as for initial placement.
+//!   If no full eligible replacement chain exists (fewer eligible
+//!   Nodes than `spec.replicas`, counting the surviving eligible
+//!   members), the chain is left as-is and plans no action: a drain
+//!   never shortens a chain and never evicts a member into nothing,
+//!   and the Volume is not reported unplaced for this reason alone.
 //! - A Volume needs placement when `spec.nodes` is unset, has a length
-//!   other than `spec.replicas`, repeats a Node, or names a Node that
-//!   is not live. A correctly placed Volume plans no action, so the
-//!   plan is a fixed point of itself.
+//!   other than `spec.replicas`, repeats a Node, names a Node that
+//!   is not live, or (per the drain rule above) sits on a cordoned
+//!   Node with a full eligible replacement chain available. A Volume
+//!   needing none of these plans no action, so the plan is a fixed
+//!   point of itself.
 //! - The planned chain has exactly `spec.replicas` distinct eligible
 //!   Nodes, never a short chain. Surviving eligible chain members keep their
 //!   positions and order (the chain order is the replication order, so
@@ -33,16 +40,18 @@
 //!   current); if `spec.replicas` shrank below the surviving count, the
 //!   earliest survivors are kept. Remaining slots are filled from eligible
 //!   Nodes not already in the chain, least loaded first -- load is the
-//!   number of chains (already correct, or planned earlier in this
-//!   pass) naming the Node -- with the Node name as tie-break. Volumes
+//!   number of chains (already correct and staying put, or planned
+//!   earlier in this pass, drains included) naming the Node -- with
+//!   the Node name as tie-break. Volumes
 //!   are processed in name order, so the same snapshot always yields
 //!   the same chains regardless of input order.
-//! - If fewer eligible Nodes than `spec.replicas` exist -- including
-//!   when only cordoned Nodes could make up the difference -- (or
-//!   `spec.replicas` is 0, which fleetr-api validation rejects; checked
-//!   defensively), nothing is planned for that Volume and it is
-//!   reported in [`VolumePlan::unplaced`] with the live and eligible
-//!   counts, never as a short chain.
+//! - If a Volume needs placement for a reason other than a cordon
+//!   drain and fewer eligible Nodes than `spec.replicas` exist --
+//!   including when only cordoned Nodes could make up the difference
+//!   -- (or `spec.replicas` is 0, which fleetr-api validation rejects;
+//!   checked defensively), nothing is planned for that Volume and it
+//!   is reported in [`VolumePlan::unplaced`] with the live and
+//!   eligible counts, never as a short chain.
 //!
 //! Binding rules:
 //! - A claim with `spec.volume_name` set is bound and plans nothing,
@@ -139,6 +148,28 @@ fn chain_correct(v: &Volume, live: &BTreeSet<&str>) -> bool {
     }
 }
 
+/// Whether this pass plans a (re)placement for `v`. An incorrect
+/// chain always needs one (it may still end up unplaced). A correct
+/// chain needs one only to drain a cordoned member, and only when a
+/// full eligible replacement chain exists: the surviving eligible
+/// members plus the eligible Nodes outside the chain must cover
+/// every cordoned member, which is exactly
+/// `spec.replicas <= eligible.len()`. Otherwise the correct chain
+/// stays put and is not reported unplaced.
+fn needs_placement(v: &Volume, live: &BTreeSet<&str>, eligible: &BTreeSet<&str>) -> bool {
+    if !chain_correct(v, live) {
+        return true;
+    }
+    let has_cordoned_member = v
+        .spec
+        .nodes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|n| !eligible.contains(n.as_str()));
+    has_cordoned_member && v.spec.replicas <= eligible.len() as u64
+}
+
 /// Plan Volume replica placement and VolumeClaim binding for one
 /// snapshot. See the module docs for the exact rules.
 pub fn plan_volumes(s: &State) -> VolumePlan {
@@ -149,8 +180,9 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
         .map(|n| n.metadata.name.as_str())
         .collect();
     // Eligible for a *new* replica: live and not cordoned. Correctness
-    // of an existing chain is judged against `live` alone, so a
-    // cordoned member does not make its chain incorrect.
+    // of an existing chain is judged against `live` alone; a cordoned
+    // member makes its chain a drain candidate (see
+    // `needs_placement`), not an incorrect one.
     let eligible: BTreeSet<&str> = s
         .nodes
         .iter()
@@ -165,12 +197,14 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
 
     let mut plan = VolumePlan::default();
 
-    // Chain load per live Node, for the least-loaded fill rule. Correct
-    // chains count from the start; planned chains are added as they are
-    // decided, so two Volumes placed in one pass spread apart.
+    // Chain load per live Node, for the least-loaded fill rule. Chains
+    // staying put count from the start; a chain being (re)planned --
+    // including a cordon drain -- counts only once its new chain is
+    // decided below, so its survivors are not double-counted and a
+    // drain planned earlier in the pass steers later fills.
     let mut load: BTreeMap<&str, usize> = live.iter().map(|&n| (n, 0)).collect();
     for v in &volumes {
-        if chain_correct(v, &live) {
+        if chain_correct(v, &live) && !needs_placement(v, &live, &eligible) {
             for n in v.spec.nodes.as_deref().unwrap_or_default() {
                 *load.entry(n.as_str()).or_default() += 1;
             }
@@ -178,7 +212,7 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
     }
 
     for v in &volumes {
-        if chain_correct(v, &live) {
+        if !needs_placement(v, &live, &eligible) {
             continue;
         }
         let wanted = v.spec.replicas;
@@ -549,13 +583,99 @@ mod tests {
     }
 
     #[test]
-    fn correct_chain_on_a_cordoned_node_is_untouched() {
-        // The existing chain already sits on cordoned n1: cordoning
-        // does not move it, so the plan stays a fixed point with no
-        // action and no unplaced report.
-        let mut s = state(3, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+    fn cordoned_chain_member_drains_to_an_eligible_replacement() {
+        // Chain n2,n1,n3 with n1 cordoned and n4/n5 eligible outside
+        // the chain: survivors n2,n3 keep their relative order and the
+        // slot is filled least-loaded first -- "other" already loads
+        // n4, so the drain lands on n5, not on n4 (name tie-break) and
+        // not back on cordoned n1. Leaving the chain parked on n1
+        // would plan no action for "data" at all.
+        let mut s = state(
+            5,
+            vec![
+                volume("data", 3, Some(&["n2", "n1", "n3"])),
+                volume("other", 1, Some(&["n4"])),
+            ],
+            vec![],
+        );
+        s.nodes[0].spec.unschedulable = true;
+        let plan = plan_volumes(&s);
+        assert_eq!(
+            plan.actions,
+            [VolumeAction::PlaceChain {
+                volume: "data".into(),
+                nodes: vec!["n2".into(), "n3".into(), "n5".into()],
+                expected_resource_version: 7,
+            }]
+        );
+        assert!(plan.unplaced.is_empty());
+
+        // Fixed point: applying the drain and re-planning is silent.
+        let mut applied = s;
+        applied.volumes[0].spec.nodes = Some(vec!["n2".into(), "n3".into(), "n5".into()]);
+        assert_eq!(plan_volumes(&applied), VolumePlan::default());
+    }
+
+    #[test]
+    fn cordoned_chain_without_a_full_replacement_is_untouched() {
+        // No eligible Node outside the chain: n1 cordoned, n2 the only
+        // eligible Node, so draining would shorten the chain. It is
+        // left as-is, with no action and no unplaced report.
+        let mut s = state(2, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
         s.nodes[0].spec.unschedulable = true;
         assert_eq!(plan_volumes(&s), VolumePlan::default());
+
+        // Partial replacement is not enough either: both members are
+        // cordoned and only n3 is eligible, so one slot could move but
+        // the other would have nowhere to go. A planner that drains
+        // whenever any replacement exists would report this unplaced
+        // (or plan a short chain) instead of leaving it alone.
+        let mut s = state(3, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        s.nodes[0].spec.unschedulable = true;
+        s.nodes[1].spec.unschedulable = true;
+        assert_eq!(plan_volumes(&s), VolumePlan::default());
+    }
+
+    #[test]
+    fn two_drains_in_one_pass_respect_load_and_converge() {
+        // Both chains sit on cordoned n1. "a" (name order first)
+        // drains onto n2, the least-loaded eligible Node by name
+        // tie-break; that planned drain loads n2, so "b" drains onto
+        // n3 instead of also taking n2. Ignoring the earlier drain in
+        // the load accounting would put both on n2.
+        let mut s = state(
+            5,
+            vec![
+                volume("a", 2, Some(&["n1", "n4"])),
+                volume("b", 2, Some(&["n1", "n5"])),
+            ],
+            vec![],
+        );
+        s.nodes[0].spec.unschedulable = true;
+        let plan = plan_volumes(&s);
+        assert_eq!(
+            plan.actions,
+            [
+                VolumeAction::PlaceChain {
+                    volume: "a".into(),
+                    nodes: vec!["n4".into(), "n2".into()],
+                    expected_resource_version: 7,
+                },
+                VolumeAction::PlaceChain {
+                    volume: "b".into(),
+                    nodes: vec!["n5".into(), "n3".into()],
+                    expected_resource_version: 7,
+                },
+            ]
+        );
+        assert!(plan.unplaced.is_empty());
+
+        // Fixed point under competition: applying both drains and
+        // re-planning yields no further action for either Volume.
+        let mut applied = s;
+        applied.volumes[0].spec.nodes = Some(vec!["n4".into(), "n2".into()]);
+        applied.volumes[1].spec.nodes = Some(vec!["n5".into(), "n3".into()]);
+        assert_eq!(plan_volumes(&applied), VolumePlan::default());
     }
 
     #[test]
