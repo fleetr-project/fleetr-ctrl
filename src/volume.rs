@@ -5,10 +5,14 @@
 //! [`plan_volumes`] is a pure, deterministic function of the observed
 //! [`State`]: it reads Nodes (with leases), Volumes and VolumeClaims and
 //! returns plain-data [`VolumeAction`]s. It writes nothing to any store
-//! and reports no `status.ready`; replica sync reporting, the data
-//! plane, scrub/repair driving and wiring into the fleetr binary are
-//! later slices. Until status reporting lands, the `volume_ready`
-//! fallback in `reconcile` stays.
+//! and reports no `status.ready`. [`plan_volume_status`] is the
+//! companion decision core that derives that status from replica
+//! reports (fleetr-ctrl#70); the data plane, scrub/repair driving and
+//! wiring into the fleetr binary are later slices. Until the
+//! integration binary actually writes this status for every Volume,
+//! the `volume_ready` fallback in `reconcile` stays: removing it
+//! before then would park dependents of a Volume whose status nobody
+//! has reported yet.
 //!
 //! Placement rules:
 //! - A Node is *live* exactly as in `reconcile`: `status.ready` with a
@@ -72,13 +76,55 @@
 //!   chain is still being placed. Readiness gating for dependents is
 //!   `reconcile`'s `volume_ready`, unchanged here.
 //!
+//! Status rules ([`plan_volume_status`]):
+//! - The input is one plain-data [`VolumeReplicaReport`] per replica
+//!   the caller observed. It mirrors the fields fleetr-volume can
+//!   report (chain `Replica::is_faulted` / `is_verifying`, the scrub
+//!   `ReplicaReport`'s generation and corrupt-extent count) without
+//!   depending on fleetr-volume: this crate must not grow that edge
+//!   for three fields, and the caller maps its Node ids to Node
+//!   names. `state` reuses fleetr-api's `ReplicaSyncState`, so the
+//!   report and the stored status speak the same vocabulary:
+//!   faulted/diverged is `Diverged`, still verifying is
+//!   `CatchingUp`, otherwise `InSync`.
+//! - For each Volume, `status.replicas` has one entry per chain
+//!   member, in chain order, copied from that member's report. A
+//!   chain member with no report gets a `CatchingUp` entry at
+//!   generation 0: a missing report never counts as in sync, but the
+//!   other members are still reported. A report naming a Node outside
+//!   the chain (for example a replaced member still reporting) or a
+//!   Volume not in the snapshot is ignored. Duplicate reports for one
+//!   member resolve to the worst of them (`Diverged` over
+//!   `CatchingUp` over `InSync`, then more corrupt extents, then the
+//!   lower generation), so the plan is deterministic regardless of
+//!   report input order and never assumes sync from one of two
+//!   disagreeing reports.
+//! - `status.ready` holds exactly when the chain is fully placed
+//!   (set, non-empty, exactly `spec.replicas` distinct Nodes), every
+//!   chain Node is live (cordoned-but-live still counts: cordoning
+//!   steers placement, it does not make a synced replica unready),
+//!   and every member reported `InSync` with no corrupt extents at
+//!   the chain generation -- the highest generation any chain member
+//!   reported, so a member still behind the newest write blocks
+//!   readiness even if it calls itself `InSync`. A Volume without a
+//!   fully placed chain is never ready; its entries still mirror
+//!   whatever chain is set (none when unset), so a stale `ready`
+//!   left over from an earlier chain is planned away instead of
+//!   lingering.
+//! - An action is emitted only when the computed status differs
+//!   from the stored one, so planning over its own output plans
+//!   nothing and the caller does not write every pass. Volumes are
+//!   processed in name order.
+//!
 //! Every action carries the object's `resource_version` from the
 //! snapshot as `expected_resource_version`, so the caller applies it
 //! with compare-and-swap and a concurrent write loses cleanly instead
 //! of being overwritten.
 
 use crate::reconcile::State;
-use fleetr_api::types::{Node, Volume, VolumeClaim};
+use fleetr_api::types::{
+    Node, ReplicaSyncState, Volume, VolumeClaim, VolumeReplicaStatus, VolumeStatus,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A write the caller should perform against the API server, guarded by
@@ -300,11 +346,136 @@ pub fn plan_volumes(s: &State) -> VolumePlan {
     plan
 }
 
+/// What the caller observed about one Volume replica, as plain data.
+/// Mirrors fleetr-volume's reportable fields without depending on
+/// that crate (see the module docs): `state` is `Diverged` for a
+/// faulted replica, `CatchingUp` while it is still verifying, and
+/// `InSync` otherwise; `generation` and `corrupt_extents` are the
+/// scrub report's store generation and CRC-failure count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeReplicaReport {
+    /// Name of the Volume this replica belongs to.
+    pub volume: String,
+    /// Name of the Node holding the replica.
+    pub node: String,
+    pub state: ReplicaSyncState,
+    /// Store generation (write sequence number) the replica had
+    /// applied when observed.
+    pub generation: u64,
+    /// Extents whose CRC failed verification in the last scrub.
+    pub corrupt_extents: u64,
+}
+
+/// A Volume status write the caller should perform, guarded by
+/// compare-and-swap on `expected_resource_version` like
+/// [`VolumeAction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeStatusAction {
+    pub volume: String,
+    /// The full computed status, replacing the stored one.
+    pub status: VolumeStatus,
+    pub expected_resource_version: u64,
+}
+
+/// How far a report is from claiming sync, worst first, for resolving
+/// duplicate reports about one chain member.
+fn report_severity(r: &VolumeReplicaReport) -> (u8, u64, std::cmp::Reverse<u64>) {
+    let state = match r.state {
+        ReplicaSyncState::Diverged => 2,
+        ReplicaSyncState::CatchingUp => 1,
+        ReplicaSyncState::InSync => 0,
+    };
+    (state, r.corrupt_extents, std::cmp::Reverse(r.generation))
+}
+
+/// Derive every Volume's `status.ready` and `status.replicas` from
+/// replica reports. See the module docs for the exact rules.
+pub fn plan_volume_status(s: &State, reports: &[VolumeReplicaReport]) -> Vec<VolumeStatusAction> {
+    let live: BTreeSet<&str> = s
+        .nodes
+        .iter()
+        .filter(|n| node_live(s, n))
+        .map(|n| n.metadata.name.as_str())
+        .collect();
+
+    // Worst report per (volume, node); reports for Volumes or Nodes
+    // outside a chain are simply never looked up below.
+    let mut by_member: BTreeMap<(&str, &str), &VolumeReplicaReport> = BTreeMap::new();
+    for r in reports {
+        let key = (r.volume.as_str(), r.node.as_str());
+        match by_member.get(&key) {
+            Some(prev) if report_severity(prev) >= report_severity(r) => {}
+            _ => {
+                by_member.insert(key, r);
+            }
+        }
+    }
+
+    let mut volumes: Vec<&Volume> = s.volumes.iter().collect();
+    volumes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+
+    let mut actions = Vec::new();
+    for v in volumes {
+        let chain: &[String] = v.spec.nodes.as_deref().unwrap_or_default();
+        let member_reports: Vec<Option<&VolumeReplicaReport>> = chain
+            .iter()
+            .map(|n| {
+                by_member
+                    .get(&(v.metadata.name.as_str(), n.as_str()))
+                    .copied()
+            })
+            .collect();
+        let replicas: Vec<VolumeReplicaStatus> = chain
+            .iter()
+            .zip(&member_reports)
+            .map(|(node, report)| match report {
+                Some(r) => VolumeReplicaStatus {
+                    node: node.clone(),
+                    state: r.state,
+                    generation: r.generation,
+                    corrupt_extents: r.corrupt_extents,
+                },
+                // No report: never assume sync.
+                None => VolumeReplicaStatus {
+                    node: node.clone(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let chain_generation = member_reports
+            .iter()
+            .filter_map(|r| r.map(|r| r.generation))
+            .max();
+        let fully_placed = !chain.is_empty()
+            && chain.len() as u64 == v.spec.replicas
+            && chain.iter().collect::<BTreeSet<_>>().len() == chain.len();
+        let ready = fully_placed
+            && chain.iter().all(|n| live.contains(n.as_str()))
+            && member_reports.iter().all(|r| {
+                r.is_some_and(|r| {
+                    r.state == ReplicaSyncState::InSync
+                        && r.corrupt_extents == 0
+                        && Some(r.generation) == chain_generation
+                })
+            });
+        let status = VolumeStatus { ready, replicas };
+        if status != v.status {
+            actions.push(VolumeStatusAction {
+                volume: v.metadata.name.clone(),
+                status,
+                expected_resource_version: v.metadata.resource_version,
+            });
+        }
+    }
+    actions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        AccessMode, NodeSpec, NodeStatus, ObjectMeta, VolumeClaimSpec, VolumeSpec, VolumeStatus,
+        AccessMode, NodeSpec, NodeStatus, ObjectMeta, ReplicaSyncState, VolumeClaimSpec,
+        VolumeSpec, VolumeStatus,
     };
 
     fn node(name: &str, ready: bool) -> Node {
@@ -717,5 +888,239 @@ mod tests {
             }]
         );
         assert!(plan.unplaced.is_empty());
+    }
+
+    fn report(node: &str, state: ReplicaSyncState, generation: u64) -> VolumeReplicaReport {
+        VolumeReplicaReport {
+            volume: "data".into(),
+            node: node.into(),
+            state,
+            generation,
+            corrupt_extents: 0,
+        }
+    }
+
+    fn in_sync(node: &str, generation: u64) -> VolumeReplicaReport {
+        report(node, ReplicaSyncState::InSync, generation)
+    }
+
+    fn entry(node: &str, state: ReplicaSyncState, generation: u64) -> VolumeReplicaStatus {
+        VolumeReplicaStatus {
+            node: node.into(),
+            state,
+            generation,
+            corrupt_extents: 0,
+        }
+    }
+
+    #[test]
+    fn status_ready_only_when_every_replica_in_sync_at_chain_generation() {
+        // Chain order is n2,n1 and reports arrive n1 first: entries
+        // follow the chain, and ready needs both members InSync at
+        // the same (chain) generation with no corruption.
+        let s = state(2, vec![volume("data", 2, Some(&["n2", "n1"]))], vec![]);
+        let reports = [in_sync("n1", 5), in_sync("n2", 5)];
+        assert_eq!(
+            plan_volume_status(&s, &reports),
+            [VolumeStatusAction {
+                volume: "data".into(),
+                status: VolumeStatus {
+                    ready: true,
+                    replicas: vec![
+                        entry("n2", ReplicaSyncState::InSync, 5),
+                        entry("n1", ReplicaSyncState::InSync, 5),
+                    ],
+                },
+                expected_resource_version: 7,
+            }]
+        );
+    }
+
+    #[test]
+    fn lagging_faulted_missing_corrupt_or_dead_member_blocks_ready() {
+        // Each defect alone blocks ready while the healthy member is
+        // still reported InSync. Assuming sync for a missing report,
+        // ignoring generation lag, or trusting reports over Node
+        // liveness would each flip one case to ready.
+        let base = || state(2, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        let mut corrupt = in_sync("n2", 5);
+        corrupt.corrupt_extents = 3;
+        let cases: Vec<(State, Vec<VolumeReplicaReport>, VolumeReplicaStatus)> = vec![
+            (
+                base(),
+                vec![
+                    in_sync("n1", 5),
+                    report("n2", ReplicaSyncState::CatchingUp, 5),
+                ],
+                entry("n2", ReplicaSyncState::CatchingUp, 5),
+            ),
+            (
+                base(),
+                vec![
+                    in_sync("n1", 5),
+                    report("n2", ReplicaSyncState::Diverged, 5),
+                ],
+                entry("n2", ReplicaSyncState::Diverged, 5),
+            ),
+            // Missing report for n2: CatchingUp at generation 0.
+            (
+                base(),
+                vec![in_sync("n1", 5)],
+                entry("n2", ReplicaSyncState::CatchingUp, 0),
+            ),
+            // InSync but behind the chain generation (n1 is at 5).
+            (
+                base(),
+                vec![in_sync("n1", 5), in_sync("n2", 4)],
+                entry("n2", ReplicaSyncState::InSync, 4),
+            ),
+            (
+                base(),
+                vec![in_sync("n1", 5), corrupt],
+                VolumeReplicaStatus {
+                    corrupt_extents: 3,
+                    ..entry("n2", ReplicaSyncState::InSync, 5)
+                },
+            ),
+        ];
+        for (s, reports, n2_entry) in cases {
+            let actions = plan_volume_status(&s, &reports);
+            assert_eq!(actions.len(), 1);
+            assert!(!actions[0].status.ready, "{reports:?}");
+            assert_eq!(
+                actions[0].status.replicas,
+                [entry("n1", ReplicaSyncState::InSync, 5), n2_entry]
+            );
+        }
+        // Both report InSync, but n2 is dead (not Ready): not ready.
+        let mut s = base();
+        s.nodes[1].status.ready = false;
+        let actions = plan_volume_status(&s, &[in_sync("n1", 5), in_sync("n2", 5)]);
+        assert_eq!(actions.len(), 1);
+        assert!(!actions[0].status.ready);
+        assert_eq!(actions[0].status.replicas.len(), 2);
+    }
+
+    #[test]
+    fn stale_report_from_replaced_member_is_ignored() {
+        // n3 was replaced by n2 in the chain but still reports,
+        // diverged and far ahead; a report for an unknown Volume is
+        // present too. Neither may block or enter the status: taking
+        // the chain generation over all reports would make n1/n2 lag.
+        let s = state(3, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        let mut unknown = report("n1", ReplicaSyncState::Diverged, 99);
+        unknown.volume = "gone".into();
+        let reports = [
+            report("n3", ReplicaSyncState::Diverged, 99),
+            unknown,
+            in_sync("n2", 5),
+            in_sync("n1", 5),
+        ];
+        let actions = plan_volume_status(&s, &reports);
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].status.ready);
+        assert_eq!(
+            actions[0].status.replicas,
+            [
+                entry("n1", ReplicaSyncState::InSync, 5),
+                entry("n2", ReplicaSyncState::InSync, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn matching_status_plans_nothing_and_plan_is_a_fixed_point() {
+        // Stored status already equals the computed one: no write.
+        // Applying a planned status and re-planning is likewise
+        // silent, so the caller does not write every pass.
+        let reports = [in_sync("n1", 5), in_sync("n2", 5)];
+        let mut v = volume("data", 2, Some(&["n1", "n2"]));
+        v.status = VolumeStatus {
+            ready: true,
+            replicas: vec![
+                entry("n1", ReplicaSyncState::InSync, 5),
+                entry("n2", ReplicaSyncState::InSync, 5),
+            ],
+        };
+        let s = state(2, vec![v], vec![]);
+        assert_eq!(plan_volume_status(&s, &reports), []);
+
+        let s = state(2, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        let actions = plan_volume_status(&s, &reports);
+        assert_eq!(actions.len(), 1);
+        let mut applied = s;
+        applied.volumes[0].status = actions[0].status.clone();
+        assert_eq!(plan_volume_status(&applied, &reports), []);
+    }
+
+    #[test]
+    fn status_plan_is_report_order_independent_and_duplicates_take_worst() {
+        // Two Volumes (input reversed) and duplicate reports for
+        // data/n2 disagreeing InSync vs Diverged: the worst report
+        // wins in either input order, actions come out by Volume
+        // name, and reversing every input changes nothing.
+        let mut other_n1 = in_sync("n1", 2);
+        other_n1.volume = "aaa".into();
+        let reports = vec![
+            in_sync("n1", 5),
+            in_sync("n2", 5),
+            report("n2", ReplicaSyncState::Diverged, 5),
+            other_n1,
+        ];
+        let s = state(
+            2,
+            vec![
+                volume("data", 2, Some(&["n1", "n2"])),
+                volume("aaa", 1, Some(&["n1"])),
+            ],
+            vec![],
+        );
+        let actions = plan_volume_status(&s, &reports);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].volume, "aaa");
+        assert!(actions[0].status.ready);
+        assert_eq!(actions[1].volume, "data");
+        assert!(!actions[1].status.ready);
+        assert_eq!(
+            actions[1].status.replicas[1],
+            entry("n2", ReplicaSyncState::Diverged, 5)
+        );
+
+        let mut reversed_reports = reports;
+        reversed_reports.reverse();
+        let mut reversed = s;
+        reversed.volumes.reverse();
+        reversed.nodes.reverse();
+        assert_eq!(plan_volume_status(&reversed, &reversed_reports), actions);
+    }
+
+    #[test]
+    fn unplaced_volume_is_never_ready_and_stale_ready_is_cleared() {
+        // Chain unset but a stale ready status lingers: the plan
+        // clears it. A partially placed chain (1 of 2) reporting
+        // InSync is likewise not ready, with the one member reported.
+        let mut v = volume("data", 2, None);
+        v.status = VolumeStatus {
+            ready: true,
+            replicas: vec![entry("n1", ReplicaSyncState::InSync, 5)],
+        };
+        let s = state(2, vec![v], vec![]);
+        assert_eq!(
+            plan_volume_status(&s, &[in_sync("n1", 5)]),
+            [VolumeStatusAction {
+                volume: "data".into(),
+                status: VolumeStatus::default(),
+                expected_resource_version: 7,
+            }]
+        );
+
+        let s = state(2, vec![volume("data", 2, Some(&["n1"]))], vec![]);
+        let actions = plan_volume_status(&s, &[in_sync("n1", 5)]);
+        assert_eq!(actions.len(), 1);
+        assert!(!actions[0].status.ready);
+        assert_eq!(
+            actions[0].status.replicas,
+            [entry("n1", ReplicaSyncState::InSync, 5)]
+        );
     }
 }

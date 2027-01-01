@@ -25,4 +25,7 @@ pub use rollback::{
     decide_rollback, AnalysisVerdict, RollbackConfig, RollbackDecision, RollbackInput,
     RollbackState,
 };
-pub use volume::{plan_volumes, UnplacedVolume, VolumeAction, VolumePlan};
+pub use volume::{
+    plan_volume_status, plan_volumes, UnplacedVolume, VolumeAction, VolumePlan,
+    VolumeReplicaReport, VolumeStatusAction,
+};
