@@ -7,8 +7,9 @@
 //! returns plain-data [`VolumeAction`]s. It writes nothing to any store
 //! and reports no `status.ready`. [`plan_volume_status`] is the
 //! companion decision core that derives that status from replica
-//! reports (fleetr-ctrl#70); the data plane, scrub/repair driving and
-//! wiring into the fleetr binary are later slices. Until the
+//! reports (fleetr-ctrl#70), and [`plan_volume_scrub_repairs`] is
+//! the scrub/repair driving decision core (fleetr-ctrl#72). The data
+//! plane and wiring into the fleetr binary are later slices. Until the
 //! integration binary actually writes this status for every Volume,
 //! the `volume_ready` fallback in `reconcile` stays: removing it
 //! before then would park dependents of a Volume whose status nobody
@@ -115,6 +116,46 @@
 //!   from the stored one, so planning over its own output plans
 //!   nothing and the caller does not write every pass. Volumes are
 //!   processed in name order.
+//!
+//! Scrub/repair rules ([`plan_volume_scrub_repairs`]):
+//! - Input is one plain-data [`VolumeScrubReport`] per replica the
+//!   caller observed, in the same no-fleetr-volume-dependency style
+//!   as the status reports; logical time is the snapshot's `now_ms`
+//!   and the bounds come from [`ScrubRepairConfig`]. Executing the
+//!   planned actions (transport, fetch, install) and feeding the
+//!   outcomes back as fresh reports remain integration work: this
+//!   function only decides, as plain data.
+//! - Only live chain members participate, with liveness exactly as
+//!   in placement: a dead member is placement's problem, and letting
+//!   its forever-missing report consume the per-pass scrub bound
+//!   would starve live replicas. Reports naming a Node outside the
+//!   chain or a Volume not in the snapshot are ignored, as in
+//!   [`plan_volume_status`]. Duplicate reports for one member merge
+//!   conservatively (union of corrupt extents, lowest generation,
+//!   oldest scrub time), so disagreement never reads as healthy and
+//!   input order cannot change the plan.
+//! - A live member whose report is missing, or whose last scrub is
+//!   older than `max_scrub_age_ms`, is planned a scrub request,
+//!   stalest first (missing counts as infinitely stale), at most
+//!   `max_scrubs_per_pass` per pass across all Volumes. Excess
+//!   requests are counted in `deferred_scrubs`, not dropped: the
+//!   plan is re-derived from the next snapshot, so deferred work is
+//!   simply planned again then.
+//! - For each corrupt extent on a reporting member, a repair is
+//!   planned from a healthy source: another reporting member whose
+//!   report does not list the extent corrupt and whose generation
+//!   is at least the target's, so a repair never overwrites newer
+//!   data with a stale copy and never reads from a corrupt source.
+//!   Among eligible sources the newest generation wins, lowest Node
+//!   name on ties, matching fleetr-volume's source rule. Repairs
+//!   are bounded by `max_repairs_per_pass` (excess counted in
+//!   `deferred_repairs`) in deterministic volume/extent/target
+//!   order. A corrupt extent with no eligible source among the
+//!   reporting members -- corrupt on every reporting replica, or
+//!   every healthy copy older than the target -- is surfaced as
+//!   unrepairable for that target instead of planning a repair.
+//!   Unrepairable surfacing is not bounded: it is a report, not
+//!   work, and hiding it behind a bound would delay the alarm.
 //!
 //! Every action carries the object's `resource_version` from the
 //! snapshot as `expected_resource_version`, so the caller applies it
@@ -468,6 +509,226 @@ pub fn plan_volume_status(s: &State, reports: &[VolumeReplicaReport]) -> Vec<Vol
         }
     }
     actions
+}
+
+/// What the caller observed about one replica's last scrub, as plain
+/// data. Mirrors fleetr-volume's scrub report fields this controller
+/// needs (store generation, corrupt extent ids) plus when the scrub
+/// ran, without depending on fleetr-volume (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeScrubReport {
+    /// Name of the Volume this replica belongs to.
+    pub volume: String,
+    /// Name of the Node holding the replica.
+    pub node: String,
+    /// Store generation (write sequence number) at scrub time.
+    pub generation: u64,
+    /// Ids of extents whose CRC failed verification in the scrub.
+    pub corrupt_extents: Vec<u64>,
+    /// Logical time (same clock as `State::now_ms`) the scrub ran.
+    pub last_scrub_ms: u64,
+}
+
+/// Bounds for one [`plan_volume_scrub_repairs`] pass, supplied by the
+/// caller so cadence policy stays outside the decision core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrubRepairConfig {
+    /// A report older than this (strictly) is stale and its replica
+    /// is planned a fresh scrub.
+    pub max_scrub_age_ms: u64,
+    /// Scrub requests planned per pass, across all Volumes.
+    pub max_scrubs_per_pass: usize,
+    /// Repairs planned per pass, across all Volumes.
+    pub max_repairs_per_pass: usize,
+}
+
+/// One scrub/repair decision for the caller to execute. Executing
+/// these (transport, fetch, install) is integration work; see the
+/// module docs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeRepairAction {
+    /// Ask this replica to scrub and report again.
+    RequestScrub { volume: String, node: String },
+    /// Copy `extent` from `source_node` over the corrupt copy on
+    /// `target_node`.
+    StartRepair {
+        volume: String,
+        extent: u64,
+        target_node: String,
+        source_node: String,
+    },
+    /// `extent` is corrupt on `node` and no reporting replica can
+    /// repair it (see the module docs). Surfaced, never repaired
+    /// from a corrupt or stale source.
+    UnrepairableExtent {
+        volume: String,
+        extent: u64,
+        node: String,
+    },
+}
+
+/// The result of one [`plan_volume_scrub_repairs`] pass. `actions`
+/// is ordered: scrub requests stalest first, then repairs and
+/// unrepairable extents interleaved in volume/extent/target order.
+/// The deferred counts are work the bounds pushed to a later pass,
+/// not work dropped (see the module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeRepairPlan {
+    pub actions: Vec<VolumeRepairAction>,
+    pub deferred_scrubs: usize,
+    pub deferred_repairs: usize,
+}
+
+/// One member's merged scrub report (see the module docs for the
+/// duplicate-merge rule).
+struct MergedScrub {
+    generation: u64,
+    corrupt: BTreeSet<u64>,
+    last_scrub_ms: u64,
+}
+
+/// Plan scrub requests, extent repairs and unrepairable surfacing
+/// for one snapshot. See the module docs for the exact rules.
+pub fn plan_volume_scrub_repairs(
+    s: &State,
+    reports: &[VolumeScrubReport],
+    config: &ScrubRepairConfig,
+) -> VolumeRepairPlan {
+    let live: BTreeSet<&str> = s
+        .nodes
+        .iter()
+        .filter(|n| node_live(s, n))
+        .map(|n| n.metadata.name.as_str())
+        .collect();
+
+    // Merge duplicate reports per (volume, node) conservatively;
+    // reports for unknown Volumes or Nodes outside a chain are
+    // never looked up below.
+    let mut merged: BTreeMap<(&str, &str), MergedScrub> = BTreeMap::new();
+    for r in reports {
+        let entry = merged
+            .entry((r.volume.as_str(), r.node.as_str()))
+            .or_insert_with(|| MergedScrub {
+                generation: r.generation,
+                corrupt: BTreeSet::new(),
+                last_scrub_ms: r.last_scrub_ms,
+            });
+        entry.generation = entry.generation.min(r.generation);
+        entry.corrupt.extend(r.corrupt_extents.iter().copied());
+        entry.last_scrub_ms = entry.last_scrub_ms.min(r.last_scrub_ms);
+    }
+
+    let mut volumes: Vec<&Volume> = s.volumes.iter().collect();
+    volumes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+
+    // Live chain members per Volume, deduplicated, in name order.
+    let members: Vec<(&Volume, Vec<&str>)> = volumes
+        .iter()
+        .map(|v| {
+            let chain: BTreeSet<&str> = v
+                .spec
+                .nodes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str)
+                .filter(|n| live.contains(n))
+                .collect();
+            (*v, chain.into_iter().collect())
+        })
+        .collect();
+
+    let mut plan = VolumeRepairPlan::default();
+
+    // Scrub requests: missing or stale, stalest first. A missing
+    // report sorts before every present one; ties break on volume
+    // then node, so the bound cuts the same tail in any input order.
+    let mut scrub_candidates: Vec<(u8, u64, &str, &str)> = Vec::new();
+    for (v, chain) in &members {
+        for node in chain {
+            match merged.get(&(v.metadata.name.as_str(), node)) {
+                None => scrub_candidates.push((0, 0, &v.metadata.name, node)),
+                Some(r) if s.now_ms.saturating_sub(r.last_scrub_ms) > config.max_scrub_age_ms => {
+                    scrub_candidates.push((1, r.last_scrub_ms, &v.metadata.name, node));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    scrub_candidates.sort();
+    for (i, &(_, _, volume, node)) in scrub_candidates.iter().enumerate() {
+        if i < config.max_scrubs_per_pass {
+            plan.actions.push(VolumeRepairAction::RequestScrub {
+                volume: volume.to_string(),
+                node: node.to_string(),
+            });
+        } else {
+            plan.deferred_scrubs += 1;
+        }
+    }
+
+    // Repairs and unrepairable surfacing, in volume/extent/target
+    // order. Only reporting members can be targets (corruption is
+    // known from a report) or sources (health is known the same
+    // way); a member with no report is asked to scrub above, not
+    // trusted as a source.
+    let mut repairs_planned = 0usize;
+    for (v, chain) in &members {
+        let reported: Vec<(&str, &MergedScrub)> = chain
+            .iter()
+            .filter_map(|node| {
+                merged
+                    .get(&(v.metadata.name.as_str(), node))
+                    .map(|r| (*node, r))
+            })
+            .collect();
+        // (extent, target) pairs needing a decision, sorted.
+        let mut work: Vec<(u64, &str)> = Vec::new();
+        for (node, r) in &reported {
+            work.extend(r.corrupt.iter().map(|&e| (e, *node)));
+        }
+        work.sort();
+        for (extent, target) in work {
+            let target_generation = merged[&(v.metadata.name.as_str(), target)].generation;
+            // Eligible source: reporting, extent not corrupt there,
+            // generation at least the target's. Newest generation
+            // wins, lowest Node name on ties (fleetr-volume's rule).
+            let source = reported
+                .iter()
+                .filter(|(node, r)| {
+                    *node != target
+                        && !r.corrupt.contains(&extent)
+                        && r.generation >= target_generation
+                })
+                .max_by(|a, b| {
+                    a.1.generation
+                        .cmp(&b.1.generation)
+                        .then_with(|| b.0.cmp(a.0))
+                });
+            match source {
+                Some((source_node, _)) => {
+                    if repairs_planned < config.max_repairs_per_pass {
+                        repairs_planned += 1;
+                        plan.actions.push(VolumeRepairAction::StartRepair {
+                            volume: v.metadata.name.clone(),
+                            extent,
+                            target_node: target.to_string(),
+                            source_node: source_node.to_string(),
+                        });
+                    } else {
+                        plan.deferred_repairs += 1;
+                    }
+                }
+                None => plan.actions.push(VolumeRepairAction::UnrepairableExtent {
+                    volume: v.metadata.name.clone(),
+                    extent,
+                    node: target.to_string(),
+                }),
+            }
+        }
+    }
+
+    plan
 }
 
 #[cfg(test)]
@@ -1121,6 +1382,320 @@ mod tests {
         assert_eq!(
             actions[0].status.replicas,
             [entry("n1", ReplicaSyncState::InSync, 5)]
+        );
+    }
+
+    fn scrub(
+        node: &str,
+        generation: u64,
+        corrupt: &[u64],
+        last_scrub_ms: u64,
+    ) -> VolumeScrubReport {
+        VolumeScrubReport {
+            volume: "data".into(),
+            node: node.into(),
+            generation,
+            corrupt_extents: corrupt.to_vec(),
+            last_scrub_ms,
+        }
+    }
+
+    fn repair_config() -> ScrubRepairConfig {
+        // Snapshot time is now=100 (see `state`): a scrub at 90 is
+        // exactly at the age bound (fresh), at 89 it is stale.
+        ScrubRepairConfig {
+            max_scrub_age_ms: 10,
+            max_scrubs_per_pass: 10,
+            max_repairs_per_pass: 10,
+        }
+    }
+
+    #[test]
+    fn missing_and_stale_reports_request_scrub_fresh_does_not() {
+        // n1 scrubbed at the age bound (fresh), n2 one tick past it
+        // (stale), n3 never reported (missing, stalest first).
+        // Treating the bound as >=, or a missing report as fresh,
+        // changes this exact list.
+        let s = state(
+            3,
+            vec![volume("data", 3, Some(&["n1", "n2", "n3"]))],
+            vec![],
+        );
+        let reports = [scrub("n1", 5, &[], 90), scrub("n2", 5, &[], 89)];
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [
+                VolumeRepairAction::RequestScrub {
+                    volume: "data".into(),
+                    node: "n3".into(),
+                },
+                VolumeRepairAction::RequestScrub {
+                    volume: "data".into(),
+                    node: "n2".into(),
+                },
+            ]
+        );
+        assert_eq!(plan.deferred_scrubs, 0);
+        assert_eq!(plan.deferred_repairs, 0);
+    }
+
+    #[test]
+    fn scrub_bound_defers_stalest_first_instead_of_dropping() {
+        // Three stale/missing members, bound 1: the missing report
+        // (n3) wins the slot and the other two are counted deferred,
+        // so a later pass still owes them scrubs. Planning in chain
+        // order would spend the slot on n1.
+        let s = state(
+            3,
+            vec![volume("data", 3, Some(&["n1", "n2", "n3"]))],
+            vec![],
+        );
+        let reports = [scrub("n1", 5, &[], 80), scrub("n2", 5, &[], 70)];
+        let config = ScrubRepairConfig {
+            max_scrubs_per_pass: 1,
+            ..repair_config()
+        };
+        let plan = plan_volume_scrub_repairs(&s, &reports, &config);
+        assert_eq!(
+            plan.actions,
+            [VolumeRepairAction::RequestScrub {
+                volume: "data".into(),
+                node: "n3".into(),
+            }]
+        );
+        assert_eq!(plan.deferred_scrubs, 2);
+    }
+
+    #[test]
+    fn repair_uses_newest_healthy_source_at_least_as_new_as_target() {
+        // Extent 4 is corrupt on n1 (generation 5). n2 is healthy but
+        // older (4: repairing from it would overwrite newer data),
+        // n3 and n4 are healthy at 7 and 6: the newest eligible
+        // source n3 wins. Extent 9 is corrupt on both n1 and n3, so
+        // n3 must not source it despite its generation; n4 (6 >= 5)
+        // does. Any rule ignoring generation or corruption picks a
+        // different source for one of the two.
+        let s = state(
+            4,
+            vec![volume("data", 4, Some(&["n1", "n2", "n3", "n4"]))],
+            vec![],
+        );
+        let reports = [
+            scrub("n1", 5, &[4, 9], 100),
+            scrub("n2", 4, &[], 100),
+            scrub("n3", 7, &[9], 100),
+            scrub("n4", 6, &[], 100),
+        ];
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [
+                VolumeRepairAction::StartRepair {
+                    volume: "data".into(),
+                    extent: 4,
+                    target_node: "n1".into(),
+                    source_node: "n3".into(),
+                },
+                VolumeRepairAction::StartRepair {
+                    volume: "data".into(),
+                    extent: 9,
+                    target_node: "n1".into(),
+                    source_node: "n4".into(),
+                },
+                // n3's copy of 9 is at generation 7; no healthy copy
+                // is that new (n4 is 6), so it is unrepairable rather
+                // than repaired backwards.
+                VolumeRepairAction::UnrepairableExtent {
+                    volume: "data".into(),
+                    extent: 9,
+                    node: "n3".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn source_tie_breaks_on_lowest_node_name() {
+        // n2 and n3 are equally new healthy sources; the lowest Node
+        // name wins regardless of report order.
+        let s = state(
+            3,
+            vec![volume("data", 3, Some(&["n1", "n2", "n3"]))],
+            vec![],
+        );
+        let reports = [
+            scrub("n3", 5, &[], 100),
+            scrub("n1", 5, &[1], 100),
+            scrub("n2", 5, &[], 100),
+        ];
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [VolumeRepairAction::StartRepair {
+                volume: "data".into(),
+                extent: 1,
+                target_node: "n1".into(),
+                source_node: "n2".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn extent_corrupt_on_every_reporting_replica_is_unrepairable() {
+        // Both reporting members have extent 2 corrupt: no repair is
+        // planned from a corrupt source, and each target is surfaced
+        // unrepairable. The silent member n3 is asked to scrub, not
+        // trusted as a source.
+        let s = state(
+            3,
+            vec![volume("data", 3, Some(&["n1", "n2", "n3"]))],
+            vec![],
+        );
+        let reports = [scrub("n1", 5, &[2], 100), scrub("n2", 5, &[2], 100)];
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [
+                VolumeRepairAction::RequestScrub {
+                    volume: "data".into(),
+                    node: "n3".into(),
+                },
+                VolumeRepairAction::UnrepairableExtent {
+                    volume: "data".into(),
+                    extent: 2,
+                    node: "n1".into(),
+                },
+                VolumeRepairAction::UnrepairableExtent {
+                    volume: "data".into(),
+                    extent: 2,
+                    node: "n2".into(),
+                },
+            ]
+        );
+        assert_eq!(plan.deferred_repairs, 0);
+    }
+
+    #[test]
+    fn repair_bound_defers_excess_in_deterministic_order() {
+        // Three corrupt extents, bound 1: the lowest extent is
+        // repaired this pass, the rest are counted deferred (planned
+        // again next pass), never silently dropped.
+        let s = state(2, vec![volume("data", 2, Some(&["n1", "n2"]))], vec![]);
+        let reports = [scrub("n1", 5, &[3, 1, 2], 100), scrub("n2", 5, &[], 100)];
+        let config = ScrubRepairConfig {
+            max_repairs_per_pass: 1,
+            ..repair_config()
+        };
+        let plan = plan_volume_scrub_repairs(&s, &reports, &config);
+        assert_eq!(
+            plan.actions,
+            [VolumeRepairAction::StartRepair {
+                volume: "data".into(),
+                extent: 1,
+                target_node: "n1".into(),
+                source_node: "n2".into(),
+            }]
+        );
+        assert_eq!(plan.deferred_repairs, 2);
+    }
+
+    #[test]
+    fn scrub_repair_plan_is_input_order_independent_and_ignores_outsiders() {
+        // Reports from outside the chain (n4, healthy and newest) and
+        // for an unknown Volume must not source a repair or suppress
+        // a scrub; reversing every input changes nothing. Duplicate
+        // reports for n2 disagree (one fresh/healthy, one stale with
+        // extent 7 corrupt): the conservative merge keeps the
+        // corruption and the stale time, so n2 is scrubbed and its
+        // extent 7 repaired from n1.
+        let mut unknown = scrub("n1", 99, &[], 100);
+        unknown.volume = "gone".into();
+        let reports = vec![
+            scrub("n4", 99, &[], 100),
+            unknown,
+            scrub("n2", 5, &[], 100),
+            scrub("n1", 5, &[1], 100),
+            scrub("n2", 5, &[7], 50),
+            scrub("n3", 5, &[], 100),
+        ];
+        let s = state(
+            4,
+            vec![
+                volume("data", 3, Some(&["n1", "n2", "n3"])),
+                volume("aaa", 1, Some(&["n1"])),
+            ],
+            vec![],
+        );
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [
+                // "aaa" on n1 has no report; "data"/n2 merged stale.
+                VolumeRepairAction::RequestScrub {
+                    volume: "aaa".into(),
+                    node: "n1".into(),
+                },
+                VolumeRepairAction::RequestScrub {
+                    volume: "data".into(),
+                    node: "n2".into(),
+                },
+                VolumeRepairAction::StartRepair {
+                    volume: "data".into(),
+                    extent: 1,
+                    target_node: "n1".into(),
+                    // n2 (merged report: corrupt only on 7) ties n3 on
+                    // generation and wins on lowest Node name; the
+                    // outsider n4 at generation 99 is ignored.
+                    source_node: "n2".into(),
+                },
+                VolumeRepairAction::StartRepair {
+                    volume: "data".into(),
+                    extent: 7,
+                    target_node: "n2".into(),
+                    source_node: "n1".into(),
+                },
+            ]
+        );
+
+        let mut reversed_reports = reports;
+        reversed_reports.reverse();
+        let mut reversed = s;
+        reversed.volumes.reverse();
+        reversed.nodes.reverse();
+        assert_eq!(
+            plan_volume_scrub_repairs(&reversed, &reversed_reports, &repair_config()),
+            plan
+        );
+    }
+
+    #[test]
+    fn dead_member_is_not_scrubbed_sourced_or_repaired() {
+        // n2 is dead (not Ready) with a fresh healthy report and n3
+        // is dead with a corrupt extent: neither consumes the scrub
+        // bound nor sources/targets a repair, so n1's corrupt extent
+        // is unrepairable among live reporting members rather than
+        // "repaired" from the dead n2.
+        let mut s = state(
+            3,
+            vec![volume("data", 3, Some(&["n1", "n2", "n3"]))],
+            vec![],
+        );
+        s.nodes[1].status.ready = false;
+        s.nodes[2].status.ready = false;
+        let reports = [
+            scrub("n1", 5, &[1], 100),
+            scrub("n2", 9, &[], 100),
+            scrub("n3", 9, &[1], 100),
+        ];
+        let plan = plan_volume_scrub_repairs(&s, &reports, &repair_config());
+        assert_eq!(
+            plan.actions,
+            [VolumeRepairAction::UnrepairableExtent {
+                volume: "data".into(),
+                extent: 1,
+                node: "n1".into(),
+            }]
         );
     }
 }

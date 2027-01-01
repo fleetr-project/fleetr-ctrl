@@ -26,6 +26,7 @@ pub use rollback::{
     RollbackState,
 };
 pub use volume::{
-    plan_volume_status, plan_volumes, UnplacedVolume, VolumeAction, VolumePlan,
-    VolumeReplicaReport, VolumeStatusAction,
+    plan_volume_scrub_repairs, plan_volume_status, plan_volumes, ScrubRepairConfig, UnplacedVolume,
+    VolumeAction, VolumePlan, VolumeRepairAction, VolumeRepairPlan, VolumeReplicaReport,
+    VolumeScrubReport, VolumeStatusAction,
 };
