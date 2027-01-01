@@ -77,12 +77,14 @@ enum Msg {
     /// Store -> requester: the objects as of now (possibly stale by the
     /// time the requester acts on them; that is the point).
     Snapshot {
-        deployment: Deployment,
+        // Boxed: Deployment grew past clippy's large-enum-variant
+        // threshold when status.rollback landed (fleetr-api#149).
+        deployment: Box<Deployment>,
         pods: Vec<Pod>,
         nodes: Vec<Node>,
     },
     /// Controller -> store: one decision from `reconcile`.
-    Apply(Action),
+    Apply(Box<Action>),
     /// Agent -> store: this Pod incarnation is Running and Ready.
     ReportReady { name: String, uid: String },
     /// Agent -> store: this Pod incarnation Failed (one-shot injection).
@@ -226,12 +228,13 @@ impl SimNode for Member {
                 Msg::SnapshotRequest => vec![(
                     from,
                     Msg::Snapshot {
-                        deployment: store.deployment.clone(),
+                        deployment: Box::new(store.deployment.clone()),
                         pods: store.pods.clone(),
                         nodes: store.nodes.clone(),
                     },
                 )],
                 Msg::Apply(action) => {
+                    let action = *action;
                     store.apply(action);
                     Vec::new()
                 }
@@ -272,7 +275,7 @@ impl SimNode for Member {
                 },
             ) => {
                 let state = State {
-                    deployments: vec![deployment],
+                    deployments: vec![*deployment],
                     pods,
                     // One Ready Node whose lease the agent keeps
                     // fresh; created Pods stay unscheduled (placement
@@ -289,7 +292,7 @@ impl SimNode for Member {
                 };
                 reconcile(&state)
                     .into_iter()
-                    .map(|action| (STORE, Msg::Apply(action)))
+                    .map(|action| (STORE, Msg::Apply(Box::new(action))))
                     .collect()
             }
             (

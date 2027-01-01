@@ -298,6 +298,10 @@ pub fn reconcile_with_analysis(s: &State) -> (Vec<Action>, BTreeMap<String, Roll
             scaled_to_zero_since_ms: d.status.scaled_to_zero_since_ms,
             awake_since_ms: d.status.awake_since_ms,
             wake_ready_since_ms: d.status.wake_ready_since_ms,
+            // Persisted rollback state is controller-owned (fleetr#279
+            // writes it); reconcile only carries it through so a status
+            // write never erases it (fleetr-ctrl#68).
+            rollback: d.status.rollback.clone(),
         };
         let want = s.effective_target(d, observed.ready_replicas, &mut observed);
         let outdated: Vec<&Pod> = live
@@ -865,10 +869,10 @@ fn next_pod_name(deployment: &str, used: &mut BTreeSet<String>) -> String {
 mod tests {
     use super::*;
     use fleetr_api::types::{
-        AccessMode, Condition, Container, DependsOn, DeploymentSpec, Endpoint, IngressRule,
-        IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate, Protocol,
-        ReplicaSyncState, ScaleToZero, ServicePort, ServiceSpec, ServiceStatus, VolumeClaimSpec,
-        VolumeReplicaStatus, VolumeSpec, VolumeStatus,
+        AccessMode, Condition, Container, DependsOn, DeploymentRollbackStatus, DeploymentSpec,
+        Endpoint, IngressRule, IngressSpec, NodeSpec, NodeStatus, PodSpec, PodStatus, PodTemplate,
+        Protocol, ReplicaSyncState, ScaleToZero, ServicePort, ServiceSpec, ServiceStatus,
+        VolumeClaimSpec, VolumeReplicaStatus, VolumeSpec, VolumeStatus,
     };
 
     const TTL: u64 = 10;
@@ -1104,6 +1108,48 @@ mod tests {
         };
         let s = state(vec![d], vec![running("web-0", "web", "n1")]);
         assert_eq!(reconcile(&s), []);
+    }
+
+    #[test]
+    fn status_write_preserves_persisted_rollback_state() {
+        // fleetr-ctrl#68: the observed status is an exhaustive literal;
+        // without the carry-through, the first reconcile status write
+        // after fleetr#279 persists rollback state would erase it.
+        let rollback = DeploymentRollbackStatus {
+            create_revision: 3,
+            revision: 7,
+            previous_revision: Some(5),
+            state_revision: Some(7),
+            breach_times_ms: vec![1_000, 2_000],
+            decided: true,
+            ..Default::default()
+        };
+        let mut d = deployment("web", 2);
+        d.status = DeploymentStatus {
+            replicas: 2,
+            ready_replicas: 2,
+            rollback: Some(rollback.clone()),
+            ..Default::default()
+        };
+        // One Pod stops being ready: ready count changes, so reconcile
+        // emits a status write that must keep the rollback block intact.
+        let s = state(
+            vec![d],
+            vec![
+                running("web-0", "web", "n1"),
+                pod("web-1", "web", Some("n1"), PodPhase::Running, false),
+            ],
+        );
+        let a = reconcile(&s);
+        let status = a
+            .iter()
+            .find_map(|x| match x {
+                Action::UpdateDeploymentStatus { status, .. } => Some(status),
+                _ => None,
+            })
+            .expect("ready-count change emits a status write");
+        assert_eq!(status.ready_replicas, 1);
+        assert_eq!(status.rollback, Some(rollback));
     }
 
     #[test]
