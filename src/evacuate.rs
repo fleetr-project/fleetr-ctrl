@@ -16,6 +16,21 @@
 //! explicit input/output value, never in a global, so the caller can
 //! persist it across restarts.
 //!
+//! Persistence: latching additionally requires the score to stay at or
+//! above `evacuate_threshold` for `persistence_ticks` consecutive
+//! ticks (fleetr-ctrl#74). The fleetr-sim sweep (fleetr-sim#14) measured
+//! the planner without it: coincident transient disk-error and
+//! memory-pressure signals (each true on 10% of ticks, fresh lease, no
+//! sustained failure) score 80 on a single tick and false-evacuated in
+//! 500/500 seeds over 600 one-second ticks. With the default of 3 ticks
+//! the seeded equivalent in this crate's tests latches in at most a
+//! handful of those seeds, and a sustained disk-error failure with
+//! lease renewals stopped latches within 2 ticks of the score crossing
+//! the threshold. Hypothesis: real transient signals coincide often
+//! enough for this to matter; verification is replaying the sweep
+//! against recorded Node-condition traces once evacuation is wired
+//! into the server loop.
+//!
 //! Concurrency cap: at most `max_concurrent_nodes` latched Nodes drain at
 //! once (highest risk first, then name order). The rest are reported as
 //! deferred and stay latched, so a deferred Node whose score later drops
@@ -65,6 +80,11 @@ pub struct EvacuateConfig {
     pub clear_threshold: u32,
     /// At most this many Nodes drain at once.
     pub max_concurrent_nodes: usize,
+    /// Consecutive ticks at or above `evacuate_threshold` required
+    /// before a Node latches, so one tick of coincident transient
+    /// signals does not start a drain. Values below 1 behave as 1
+    /// (latch on the first tick over the threshold).
+    pub persistence_ticks: u32,
 }
 
 impl Default for EvacuateConfig {
@@ -83,6 +103,7 @@ impl Default for EvacuateConfig {
             evacuate_threshold: 70,
             clear_threshold: 40,
             max_concurrent_nodes: 1,
+            persistence_ticks: 3,
         }
     }
 }
@@ -109,11 +130,17 @@ pub struct PodPlacement {
 }
 
 /// Hysteresis state the caller persists between ticks: the Nodes whose
-/// evacuation is latched (started, not yet cleared). Deferred Nodes
-/// (latched but beyond the concurrency cap) are included.
+/// evacuation is latched (started, not yet cleared), plus the
+/// consecutive over-threshold tick count for Nodes not yet latched.
+/// Deferred Nodes (latched but beyond the concurrency cap) are
+/// included in `latched`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvacuateState {
     pub latched: BTreeSet<String>,
+    /// Consecutive ticks at or above the evacuate threshold, per
+    /// unlatched Node. A tick below the threshold, latching, or the
+    /// Node vanishing removes the entry.
+    pub pending_ticks: BTreeMap<String, u32>,
 }
 
 /// Everything one planning tick observes.
@@ -206,18 +233,35 @@ pub fn plan_evacuation(input: &EvacuateInput, config: &EvacuateConfig) -> Evacua
         *entry = (*entry).max(score);
     }
 
-    // Latch transition: start at the evacuate threshold, clear only
+    // Latch transition: start only after `persistence_ticks`
+    // consecutive ticks at or above the evacuate threshold, clear only
     // below the clear threshold. Nodes absent from the input are gone
     // and drop out of the state.
     let clear = config.clear_threshold.min(config.evacuate_threshold);
-    let mut latched: Vec<(&str, u32)> = scores
-        .iter()
-        .filter(|(name, score)| {
-            **score >= config.evacuate_threshold
-                || (input.state.latched.contains(**name) && **score >= clear)
-        })
-        .map(|(name, score)| (*name, *score))
-        .collect();
+    let persistence = config.persistence_ticks.max(1);
+    let mut pending_ticks: BTreeMap<String, u32> = BTreeMap::new();
+    let mut latched: Vec<(&str, u32)> = Vec::new();
+    for (name, score) in &scores {
+        let was_latched = input.state.latched.contains(*name);
+        if was_latched && *score >= clear {
+            latched.push((name, *score));
+        } else if *score >= config.evacuate_threshold {
+            let count = input
+                .state
+                .pending_ticks
+                .get(*name)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            if count >= persistence {
+                latched.push((name, *score));
+            } else {
+                pending_ticks.insert(name.to_string(), count);
+            }
+        }
+        // Below the evacuate threshold (and not latched): any pending
+        // count resets, so transients must be consecutive to latch.
+    }
     // Highest risk first, then stable name order.
     latched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
@@ -239,6 +283,7 @@ pub fn plan_evacuation(input: &EvacuateInput, config: &EvacuateConfig) -> Evacua
         deferred_nodes: deferred.iter().map(|(name, _)| name.to_string()).collect(),
         next_state: EvacuateState {
             latched: latched.iter().map(|(name, _)| name.to_string()).collect(),
+            pending_ticks,
         },
         ..EvacuationPlan::default()
     };
@@ -315,6 +360,15 @@ mod tests {
         }
     }
 
+    /// Default config with persistence disabled, for tests about
+    /// latching/hysteresis/caps rather than the persistence rule.
+    fn immediate() -> EvacuateConfig {
+        EvacuateConfig {
+            persistence_ticks: 1,
+            ..EvacuateConfig::default()
+        }
+    }
+
     fn input(nodes: Vec<NodeRiskInput>, pods: Vec<PodPlacement>) -> EvacuateInput {
         EvacuateInput {
             nodes,
@@ -339,7 +393,7 @@ mod tests {
 
     #[test]
     fn flapping_condition_does_not_alternate_evacuate_and_cancel() {
-        let config = EvacuateConfig::default();
+        let config = immediate();
         let pods = vec![
             pod("p1", "n1", Some("web"), true),
             pod("p2", "n2", Some("web"), true),
@@ -382,7 +436,7 @@ mod tests {
     fn concurrency_cap_defers_lower_risk_nodes_but_keeps_them_latched() {
         let config = EvacuateConfig {
             max_concurrent_nodes: 2,
-            ..EvacuateConfig::default()
+            ..immediate()
         };
         let mut stale = node("n3", true, true);
         stale.lease_last_renewed_ms = None; // +40 cap: highest risk.
@@ -429,7 +483,7 @@ mod tests {
                     pod("job-0", "n1", Some("job"), false),
                 ],
             ),
-            &EvacuateConfig::default(),
+            &immediate(),
         );
         let moved: Vec<&str> = plan.moves.iter().map(|m| m.pod.as_str()).collect();
         assert_eq!(moved, ["job-0", "web-0"]);
@@ -454,7 +508,7 @@ mod tests {
     fn plan_never_moves_every_ready_replica_of_a_deployment() {
         let config = EvacuateConfig {
             max_concurrent_nodes: 2,
-            ..EvacuateConfig::default()
+            ..immediate()
         };
         // Both Ready replicas of "web" sit on draining Nodes: moving
         // both would take "web" to zero Ready Pods, so in the
@@ -491,7 +545,7 @@ mod tests {
                     pod("web-2", "n1", Some("web"), true),
                 ],
             ),
-            &EvacuateConfig::default(),
+            &immediate(),
         );
         let moved: Vec<&str> = plan.moves.iter().map(|m| m.pod.as_str()).collect();
         assert_eq!(moved, ["web-0", "web-1"]);
@@ -503,7 +557,7 @@ mod tests {
     fn same_input_twice_and_shuffled_yields_identical_plan() {
         let config = EvacuateConfig {
             max_concurrent_nodes: 2,
-            ..EvacuateConfig::default()
+            ..immediate()
         };
         let nodes = vec![
             node("n2", true, true),
@@ -564,7 +618,7 @@ mod tests {
     fn deferred_node_in_hysteresis_band_is_not_forgotten() {
         let config = EvacuateConfig {
             max_concurrent_nodes: 1,
-            ..EvacuateConfig::default()
+            ..immediate()
         };
         // Both Nodes latch; n1 drains, n2 defers.
         let plan = plan_evacuation(
@@ -581,6 +635,103 @@ mod tests {
         inp.state = plan.next_state;
         let plan = plan_evacuation(&inp, &config);
         assert_eq!(plan.draining_nodes, ["n2"]);
+    }
+
+    #[test]
+    fn coincident_transients_must_persist_to_latch() {
+        let config = EvacuateConfig::default();
+        assert_eq!(config.persistence_ticks, 3);
+        let tick = |disk: bool, memory: bool, state: EvacuateState| {
+            let mut inp = input(vec![node("n1", disk, memory)], vec![]);
+            inp.state = state;
+            plan_evacuation(&inp, &config)
+        };
+        // One tick of disk + memory (80) does not latch.
+        let plan = tick(true, true, EvacuateState::default());
+        assert!(plan.draining_nodes.is_empty());
+        assert_eq!(plan.next_state.pending_ticks.get("n1"), Some(&1));
+        // A quiet tick resets the count: transients must be consecutive.
+        let plan = tick(false, false, plan.next_state);
+        assert!(plan.next_state.pending_ticks.is_empty());
+        // Two consecutive ticks still do not latch; the third does.
+        let plan = tick(true, true, plan.next_state);
+        let plan = tick(true, true, plan.next_state);
+        assert!(plan.draining_nodes.is_empty());
+        assert_eq!(plan.next_state.pending_ticks.get("n1"), Some(&2));
+        let plan = tick(true, true, plan.next_state);
+        assert_eq!(plan.draining_nodes, ["n1"]);
+        assert!(plan.next_state.pending_ticks.is_empty());
+        // persistence_ticks below 1 latches immediately.
+        let config = EvacuateConfig {
+            persistence_ticks: 0,
+            ..EvacuateConfig::default()
+        };
+        let plan = plan_evacuation(&input(vec![node("n1", true, true)], vec![]), &config);
+        assert_eq!(plan.draining_nodes, ["n1"]);
+    }
+
+    /// Seeded equivalent of the fleetr-sim#14 sweep (500 seeds x 600
+    /// one-second ticks): coincident transients must no longer latch
+    /// in (nearly) every seed, and a sustained failure must latch
+    /// within a stated bound after crossing the threshold.
+    #[test]
+    fn seeded_sweep_coincident_transients_rarely_latch() {
+        let config = EvacuateConfig::default();
+        // xorshift64*, deterministic across runs and platforms.
+        let rng = |state: &mut u64| {
+            let mut x = *state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *state = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let mut latched_seeds = 0;
+        for seed in 1..=500u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut evac_state = EvacuateState::default();
+            let mut latched = false;
+            for tick in 0..600u64 {
+                // Disk-error and memory-pressure each true on 10% of
+                // ticks, independently; lease always fresh.
+                let disk = rng(&mut state) % 10 == 0;
+                let memory = rng(&mut state) % 10 == 0;
+                let mut n = node("n1", disk, memory);
+                n.lease_last_renewed_ms = Some(tick * 1000);
+                let mut inp = input(vec![n], vec![]);
+                inp.state = evac_state;
+                inp.now_ms = tick * 1000;
+                let plan = plan_evacuation(&inp, &config);
+                latched |= !plan.next_state.latched.is_empty();
+                evac_state = plan.next_state;
+            }
+            latched_seeds += u32::from(latched);
+        }
+        // Without persistence this was 500/500 (fleetr-sim#14). Three
+        // consecutive coincident ticks at 1% per tick expect well
+        // under 1 seed in 500; allow a wide margin for the bound.
+        assert!(
+            latched_seeds <= 5,
+            "coincident transients latched in {latched_seeds}/500 seeds"
+        );
+
+        // Sustained disk error, lease renewals stopped at t=0: the
+        // score crosses 70 once the lease is over 9 s overdue
+        // (tick 20 at 1 s ticks), and persistence adds exactly
+        // persistence_ticks - 1 ticks, so latching by tick 22.
+        let mut evac_state = EvacuateState::default();
+        let mut latch_tick = None;
+        for tick in 0..60u64 {
+            let mut inp = input(vec![node("n1", true, false)], vec![]);
+            inp.state = evac_state;
+            inp.now_ms = tick * 1000;
+            let plan = plan_evacuation(&inp, &config);
+            if latch_tick.is_none() && !plan.next_state.latched.is_empty() {
+                latch_tick = Some(tick);
+            }
+            evac_state = plan.next_state;
+        }
+        assert_eq!(latch_tick, Some(22));
     }
 
     #[test]
