@@ -19,7 +19,9 @@
 //!    (Deployment: at least `replicas` ready live Pods; Pod: live and ready;
 //!    Node: live; Service: cluster IP allocated and at least one endpoint Pod
 //!    live and ready; Ingress: every rule's backend Service Ready on the
-//!    named port; Volume: replica chain set and fully live; VolumeClaim:
+//!    named port; Volume: replica chain set and fully live and, once
+//!    replica reporting is active (see `volume_ready`), reported in sync;
+//!    VolumeClaim:
 //!    bound to a Ready Volume). Scale-to-zero exception (rule 8,
 //!    docs/scale-to-zero.md section 5): an opted-in Deployment recorded
 //!    asleep is Ready for gating, as is a Service whose unambiguous
@@ -702,18 +704,28 @@ impl State {
     /// A Volume is Ready when it exists, its replica chain `spec.nodes` is set
     /// with exactly `spec.replicas` entries, every Node in the chain is live,
     /// and the volume controller's reported status (`VolumeStatus`, fleetr-api#117)
-    /// says the replicas are in sync (`status.ready`). The chain/liveness half
-    /// is re-checked rather than trusting `status.ready` alone: the status may
-    /// lag the snapshot, so a chain Node that has since died still blocks.
-    // shortcut: a Volume with no reported replicas (`status.replicas` empty --
-    // stored before fleetr-api#117, or not yet reported) falls back to the
-    // chain/liveness checks only, because no volume controller writes Volume
-    // status yet and gating on it would park dependents forever. Remove the
-    // fallback once the volume controller reports status for every Volume.
+    /// says the replicas are in sync (`status.ready` with reported replicas).
+    /// The chain/liveness half is re-checked rather than trusting
+    /// `status.ready` alone: the status may lag the snapshot, so a chain Node
+    /// that has since died still blocks.
+    // shortcut: verified 2027-01-02 against fleetr's controller wiring
+    // (fleetr#300): the server still supplies `NoVolumeReports`, and a pass
+    // with no reports writes no Volume status at all, so a Volume's
+    // `status.replicas` can stay empty forever and gating on it
+    // unconditionally would park dependents forever. The empty-replicas
+    // fallback therefore applies only while no Volume in the snapshot has
+    // reported replicas -- proof no reporter is active. Once any Volume
+    // has reported replicas, reporting is demonstrably active and an
+    // empty `status.replicas` means "not yet reported", not Ready: the
+    // status planner writes an entry per chain member on the next pass,
+    // so the dependent parks only until that write lands. Remove the
+    // fallback entirely once the server wires a real replica reporter.
     fn volume_ready(&self, name: &str) -> bool {
+        let reporting_active = self.volumes.iter().any(|v| !v.status.replicas.is_empty());
         self.volumes.iter().any(|v| {
             v.metadata.name == name
-                && (v.status.ready || v.status.replicas.is_empty())
+                && ((v.status.ready && !v.status.replicas.is_empty())
+                    || (v.status.replicas.is_empty() && !reporting_active))
                 && v.spec.nodes.as_ref().is_some_and(|chain| {
                     // Defensive: fleetr-api validation already requires replicas >= 1.
                     !chain.is_empty()
@@ -1408,10 +1420,50 @@ mod tests {
             !starts(reported(true, &["n1", "n2"])),
             "ready status, dead chain node"
         );
-        // Pre-status fallback: nothing reported yet (empty replicas,
-        // ready=false) still gates on chain/liveness only, so dependents of a
-        // Volume no controller has reported on are not parked forever.
-        assert!(starts(volume("data", 1, Some(&["n1"]))), "pre-status");
+        // No reporter active anywhere in the snapshot (empty replicas,
+        // ready=false, and no other Volume has reported either): the
+        // fallback still gates on chain/liveness only, so dependents are
+        // not parked forever while the server supplies no replica reports
+        // at all (see `volume_ready`).
+        assert!(starts(volume("data", 1, Some(&["n1"]))), "no reporter");
+    }
+
+    #[test]
+    fn volume_with_empty_replicas_is_not_ready_once_reporting_is_active() {
+        // Another Volume in the same snapshot has reported replicas, so a
+        // reporter is demonstrably active: "data" has a live chain but no
+        // reported replicas yet, and its dependent stays parked. The old
+        // empty-replicas fallback started the dependent here.
+        let mut other = volume("other", 1, Some(&["n1"]));
+        other.status = VolumeStatus {
+            ready: true,
+            replicas: vec![VolumeReplicaStatus {
+                node: "n1".into(),
+                state: ReplicaSyncState::InSync,
+                generation: 0,
+                corrupt_extents: 0,
+            }],
+        };
+        let starts = |v: Volume| {
+            let mut s = volume_state(Kind::Volume, "data");
+            s.volumes.push(v);
+            s.volumes.push(other.clone());
+            !created(&reconcile(&s)).is_empty()
+        };
+        assert!(
+            !starts(volume("data", 1, Some(&["n1"]))),
+            "live chain, empty status.replicas, reporting active"
+        );
+        // `status.ready` without reported replicas does not count either:
+        // readiness requires ready *with* reported replicas.
+        let mut forged = volume("data", 1, Some(&["n1"]));
+        forged.status.ready = true;
+        assert!(!starts(forged), "ready=true but no reported replicas");
+        // And a Volume reported ready with replicas starts its dependent
+        // in the same reporting-active snapshot.
+        let mut ready = volume("data", 1, Some(&["n1"]));
+        ready.status = other.status.clone();
+        assert!(starts(ready), "reported ready with replicas");
     }
 
     #[test]
