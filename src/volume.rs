@@ -11,9 +11,10 @@
 //! the scrub/repair driving decision core (fleetr-ctrl#72). The data
 //! plane and wiring into the fleetr binary are later slices. Until the
 //! integration binary actually writes this status for every Volume,
-//! the `volume_ready` fallback in `reconcile` stays: removing it
-//! before then would park dependents of a Volume whose status nobody
-//! has reported yet.
+//! `reconcile`'s `volume_ready` keeps its empty-replicas fallback for
+//! snapshots where no Volume has reported replicas at all; once any
+//! Volume has reported, an unreported Volume is not Ready
+//! (fleetr-ctrl#76).
 //!
 //! Placement rules:
 //! - A Node is *live* exactly as in `reconcile`: `status.ready` with a
